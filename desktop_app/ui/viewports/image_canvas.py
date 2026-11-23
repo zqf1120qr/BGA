@@ -50,11 +50,16 @@ from desktop_app.ui.viewports.bridge_item import BridgeDefectGraphicsItem
 class ImageCanvasView(QGraphicsView):
     sig_ball_selected = Signal(int)           # 焊球被点击选中信号 (传递 ball_index)
     sig_ball_review_toggled = Signal(int)     # 焊球复核切换信号 (传递 ball_index)
+    sig_ball_review_mode = Signal(int, str)   # 焊球复核模式信号 (ball_index, 'PASS'|'IGNORED'|'RESTORE')
     sig_bridge_review_toggled = Signal(int)   # 桥连复核切换信号 (传递 bridge_index)
+    sig_bridge_review_mode = Signal(int, str) # 桥连复核模式信号 (bridge_index, 'PASS'|'IGNORED'|'RESTORE')
     sig_crop_confirmed = Signal(tuple)        # 裁剪确认信号 (传递 (x1, y1, x2, y2))
     sig_crop_cancelled = Signal()             # 裁剪取消信号
     sig_zoom_changed = Signal(float)          # 缩放比例改变信号 (例如 1.25 即 125%)
     sig_annotations_restored = Signal(int)    # 一键恢复所有隐藏标注信号 (传递恢复数量)
+    sig_supplement_point = Signal(float, float) # 补检单点点击 (cx, cy)
+    sig_supplement_roi = Signal(tuple)        # 补检框选区域 (x1, y1, x2, y2)
+    sig_supplement_cancelled = Signal()       # ESC/右键退出补检模式
 
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -85,6 +90,10 @@ class ImageCanvasView(QGraphicsView):
         self.current_alpha = 1.0
         self.is_space_pressed = False
         self.is_crop_mode = False
+        self.is_supplement_mode = False
+        self._supp_drawing = False
+        self._supp_start_scene = QPointF()
+        self._supp_rect_item: Optional[QGraphicsRectItem] = None
         self.raw_image_width = 0
         self.raw_image_height = 0
 
@@ -149,6 +158,7 @@ class ImageCanvasView(QGraphicsView):
                 on_hover_enter_callback=self._handle_hover_enter,
                 on_hover_leave_callback=self._handle_hover_leave,
                 on_review_toggled_callback=self.sig_ball_review_toggled.emit,
+                on_review_mode_callback=self.sig_ball_review_mode.emit,
             )
             item.setZValue(10.0)
             item.set_view_mode(self.current_view_mode)
@@ -162,6 +172,7 @@ class ImageCanvasView(QGraphicsView):
                 bridge_data=b,
                 bridge_index=idx,
                 on_review_toggled_callback=self.sig_bridge_review_toggled.emit,
+                on_review_mode_callback=self.sig_bridge_review_mode.emit,
             )
             b_item.set_view_mode(self.current_view_mode)
             b_item.set_alpha(self.current_alpha)
@@ -299,9 +310,45 @@ class ImageCanvasView(QGraphicsView):
             self.current_zoom = self.transform().m11()
             self.sig_zoom_changed.emit(self.current_zoom)
 
+    def set_supplement_mode(self, enabled: bool):
+        """开启/关闭画布点选+框选智能补检模式"""
+        self.is_supplement_mode = bool(enabled)
+        self._supp_drawing = False
+        if self._supp_rect_item is not None:
+            self.scene.removeItem(self._supp_rect_item)
+            self._supp_rect_item = None
+        if self.is_supplement_mode:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
     def mousePressEvent(self, event):
         self.hover_hud.hide()
         pos = event.position().toPoint()
+
+        # 0. 补检模式：左键点击(单点)或拖拽(框选)；右键取消退出补检
+        if self.is_supplement_mode:
+            if event.button() == Qt.MouseButton.LeftButton:
+                scene_pt = self.mapToScene(pos)
+                self._supp_drawing = True
+                self._supp_start_scene = scene_pt
+                if self._supp_rect_item is not None:
+                    self.scene.removeItem(self._supp_rect_item)
+                self._supp_rect_item = QGraphicsRectItem(QRectF(scene_pt, scene_pt))
+                pen = QPen(QColor(56, 189, 248), 1.8, Qt.PenStyle.DashLine)
+                pen.setCosmetic(True)
+                self._supp_rect_item.setPen(pen)
+                self._supp_rect_item.setBrush(QBrush(QColor(56, 189, 248, 35)))
+                self._supp_rect_item.setZValue(90.0)
+                self.scene.addItem(self._supp_rect_item)
+                event.accept()
+                return
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.set_supplement_mode(False)
+                self.sig_supplement_cancelled.emit()
+                event.accept()
+                return
+
         # 1. 鼠标中键或右键：在视口任意位置均可即时平移
         if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
             self._is_panning = True
@@ -327,6 +374,12 @@ class ImageCanvasView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self.is_supplement_mode and self._supp_drawing and self._supp_rect_item is not None:
+            cur_scene = self.mapToScene(event.position().toPoint())
+            rect = QRectF(self._supp_start_scene, cur_scene).normalized()
+            self._supp_rect_item.setRect(rect)
+            event.accept()
+            return
         if self._is_panning:
             pos = event.position().toPoint()
             delta = pos - self._pan_start_pos
@@ -339,6 +392,19 @@ class ImageCanvasView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self.is_supplement_mode and self._supp_drawing and event.button() == Qt.MouseButton.LeftButton:
+            self._supp_drawing = False
+            cur_scene = self.mapToScene(event.position().toPoint())
+            rect = QRectF(self._supp_start_scene, cur_scene).normalized()
+            if self._supp_rect_item is not None:
+                self.scene.removeItem(self._supp_rect_item)
+                self._supp_rect_item = None
+            if rect.width() < 8.0 and rect.height() < 8.0:
+                self.sig_supplement_point.emit(float(cur_scene.x()), float(cur_scene.y()))
+            else:
+                self.sig_supplement_roi.emit((float(rect.left()), float(rect.top()), float(rect.right()), float(rect.bottom())))
+            event.accept()
+            return
         if self._is_panning:
             self._is_panning = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -373,6 +439,11 @@ class ImageCanvasView(QGraphicsView):
                 event.accept()
                 return
         elif event.key() == Qt.Key.Key_Escape and not event.isAutoRepeat():
+            if self.is_supplement_mode:
+                self.set_supplement_mode(False)
+                self.sig_supplement_cancelled.emit()
+                event.accept()
+                return
             # Esc 键：一键恢复所有被手动点击隐藏/消隐的缺陷标注显示
             restored = self.restore_all_annotations_visibility()
             self.sig_annotations_restored.emit(restored)

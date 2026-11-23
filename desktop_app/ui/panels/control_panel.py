@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -33,6 +34,7 @@ class ControlActionPanel(QFrame):
     sig_confirm_crop = Signal()            # 确认裁剪
     sig_cancel_crop = Signal()             # 取消裁剪
     sig_reset_image = Signal()             # 重置回原始图像
+    sig_supplement_toggled = Signal(bool)  # 进入/退出画布点选+框选补检模式
     sig_start_inspection = Signal()        # 开始质检任务
     sig_stop_inspection = Signal()         # 停止质检任务
     sig_export_pdf = Signal()              # 导出 PDF 报告
@@ -99,6 +101,28 @@ class ControlActionPanel(QFrame):
         self.lbl_file_dim.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px;")
         file_grid.addWidget(self.lbl_file_dim, 1, 1)
 
+        file_grid.addWidget(_mk_key("产品名称:"), 2, 0)
+        self.edit_product_name = QLineEdit()
+        self.edit_product_name.setPlaceholderText("留空默认文件夹/图片名")
+        self.edit_product_name.setStyleSheet("""
+            QLineEdit {
+                background-color: #0b1120;
+                color: #f1f5f9;
+                border: 1px solid #334155;
+                border-radius: 4px;
+                font-size: 12px;
+                padding: 3px 6px;
+            }
+            QLineEdit:hover {
+                border: 1px solid #475569;
+            }
+            QLineEdit:focus {
+                border: 1px solid #38bdf8;
+                background-color: #0f172a;
+            }
+        """)
+        file_grid.addWidget(self.edit_product_name, 2, 1)
+
         card_image_layout.addWidget(file_card)
 
         # 裁剪交互控制
@@ -137,6 +161,14 @@ class ControlActionPanel(QFrame):
         self.btn_reset_img.clicked.connect(self.sig_reset_image.emit)
         self.btn_reset_img.hide()
         card_image_layout.addWidget(self.btn_reset_img)
+
+        self.btn_supplement = QPushButton("智能补检焊点 (点选/框选)")
+        self.btn_supplement.setCheckable(True)
+        self.btn_supplement.setMinimumHeight(32)
+        self.btn_supplement.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_supplement.setToolTip("开启后：左键单击漏检焊球中心补检单颗，或拉框一次性补检区域内漏检焊球（右键/ESC退出）")
+        self.btn_supplement.toggled.connect(self._on_supplement_toggled)
+        card_image_layout.addWidget(self.btn_supplement)
 
         main_layout.addWidget(self.card_image)
 
@@ -200,6 +232,10 @@ class ControlActionPanel(QFrame):
         else:
             self.lbl_file_dim.setText("-- × -- px")
 
+    def get_product_name(self) -> str:
+        """获取用户在左侧输入的产品名称（去除首尾空白）"""
+        return self.edit_product_name.text().strip()
+
     def show_crop_actions(self, show: bool):
         if show:
             self.crop_action_frame.show()
@@ -259,3 +295,32 @@ class ControlActionPanel(QFrame):
     def _on_enter_crop(self):
         self.show_crop_actions(True)
         self.sig_enter_crop.emit()
+
+    def _on_supplement_toggled(self, checked: bool):
+        self.set_supplement_active(checked, emit_signal=False)
+        self.sig_supplement_toggled.emit(checked)
+
+    def set_supplement_active(self, active: bool, emit_signal: bool = False):
+        """同步补检按钮的视觉与选中状态"""
+        if not emit_signal:
+            self.btn_supplement.blockSignals(True)
+        self.btn_supplement.setChecked(active)
+        if active:
+            self.btn_supplement.setText("退出补检模式 (ESC / 右键)")
+            self.btn_supplement.setStyleSheet("""
+                QPushButton {
+                    background-color: #0369a1;
+                    border: 1px solid #38bdf8;
+                    color: #ffffff;
+                    font-weight: bold;
+                    border-radius: 6px;
+                }
+                QPushButton:hover {
+                    background-color: #0284c7;
+                }
+            """)
+        else:
+            self.btn_supplement.setText("智能补检焊点 (点选/框选)")
+            self.btn_supplement.setStyleSheet("")
+        if not emit_signal:
+            self.btn_supplement.blockSignals(False)

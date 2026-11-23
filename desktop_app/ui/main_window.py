@@ -382,6 +382,73 @@ def _same_file_path(p1: str, p2: str) -> bool:
         return p1 == p2
 
 
+def _apply_win32_window_icon(widget: QWidget, icon_path: str) -> tuple[int, int]:
+    """在 Windows 下强制通过 Win32 API 绑定窗口与窗口类图标，避免无边框窗口在任务栏回退为默认图标"""
+    if sys.platform != "win32" or not icon_path or not os.path.exists(icon_path):
+        return (0, 0)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        set_class_long = getattr(user32, "SetClassLongPtrW", None) or user32.SetClassLongW
+        set_class_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_class_long.restype = ctypes.c_ssize_t
+
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        LR_DEFAULTSIZE = 0x0040
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
+
+        # 获取系统大/小图标推荐尺寸，兼顾高 DPI 任务栏
+        big_cx = user32.GetSystemMetrics(11) or 32    # SM_CXICON
+        big_cy = user32.GetSystemMetrics(12) or 32    # SM_CYICON
+        small_cx = user32.GetSystemMetrics(49) or 16  # SM_CXSMICON
+        small_cy = user32.GetSystemMetrics(50) or 16  # SM_CYSMICON
+
+        hicon_big = user32.LoadImageW(
+            None, icon_path, IMAGE_ICON, big_cx, big_cy, LR_LOADFROMFILE
+        ) or user32.LoadImageW(
+            None, icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
+        )
+        hicon_small = user32.LoadImageW(
+            None, icon_path, IMAGE_ICON, small_cx, small_cy, LR_LOADFROMFILE
+        ) or hicon_big
+
+        hwnd = int(widget.winId())
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, int(hicon_big))
+            set_class_long(hwnd, GCLP_HICON, int(hicon_big))
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, int(hicon_small))
+            set_class_long(hwnd, GCLP_HICONSM, int(hicon_small))
+        return (int(hicon_big or 0), int(hicon_small or 0))
+    except Exception:
+        return (0, 0)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -395,9 +462,11 @@ class MainWindow(QMainWindow):
 
         # 绑定应用与窗口专属图标与标题 (确保任务栏与系统原生显示)
         self.setWindowTitle("X射线智能工业质检工作站")
-        icon_path = get_app_icon_path()
-        if icon_path and os.path.exists(icon_path):
-            self.setWindowIcon(QIcon(icon_path))
+        self._app_icon_path = get_app_icon_path()
+        self._win32_icon_applied = False
+        if self._app_icon_path and os.path.exists(self._app_icon_path):
+            self.setWindowIcon(QIcon(self._app_icon_path))
+            _apply_win32_window_icon(self, self._app_icon_path)
 
         self.config = app_config_mgr.config
         self.session = InspectionSession()
@@ -529,6 +598,13 @@ class MainWindow(QMainWindow):
         self.resizer = FramelessResizer(self)
         self.resizer.attach(self)
         self.resizer.attach(root_container)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_win32_icon_applied", False):
+            self._win32_icon_applied = True
+            if getattr(self, "_app_icon_path", ""):
+                _apply_win32_window_icon(self, self._app_icon_path)
 
     def changeEvent(self, event):
         if event.type() == QEvent.Type.WindowStateChange:
@@ -949,6 +1025,7 @@ class MainWindow(QMainWindow):
         self.panel_control.sig_confirm_crop.connect(self.canvas.confirm_crop)
         self.panel_control.sig_cancel_crop.connect(self.canvas.cancel_crop)
         self.panel_control.sig_reset_image.connect(self._reset_to_original_image)
+        self.panel_control.sig_supplement_toggled.connect(self._handle_supplement_toggled)
         self.panel_control.sig_start_inspection.connect(self.start_inspection)
         self.panel_control.sig_stop_inspection.connect(self.stop_inspection)
         self.panel_control.sig_export_pdf.connect(self.export_pdf)
@@ -971,9 +1048,15 @@ class MainWindow(QMainWindow):
 
         # 人工复核交互信号联动 (画布图元右键/快捷键R/表格操作按钮/表格右键)
         self.canvas.sig_ball_review_toggled.connect(self._handle_ball_review_toggled)
+        self.canvas.sig_ball_review_mode.connect(self._handle_ball_review_mode)
         self.canvas.sig_bridge_review_toggled.connect(self._handle_bridge_review_toggled)
+        self.canvas.sig_bridge_review_mode.connect(self._handle_bridge_review_mode)
         self.panel_defect_table.sig_ball_review_toggled.connect(self._handle_ball_review_toggled)
+        self.panel_defect_table.sig_ball_review_mode.connect(self._handle_ball_review_mode)
         self.canvas.sig_annotations_restored.connect(lambda n: self._handle_restore_annotations())
+        self.canvas.sig_supplement_point.connect(self._handle_supplement_point)
+        self.canvas.sig_supplement_roi.connect(self._handle_supplement_roi)
+        self.canvas.sig_supplement_cancelled.connect(lambda: self.panel_control.set_supplement_active(False))
 
 
     def _on_hardware_updated(self, text: str, color: str):
@@ -1092,10 +1175,7 @@ class MainWindow(QMainWindow):
             # 恢复当前工件历史人工复核记录 (按需抽查记录不丢失)
             cached_rev = self.batch_review_overrides.get(target_path, {})
             if cached_rev:
-                for b_idx, stat in cached_rev.get("balls", {}).items():
-                    self.session.manual_review_ball(b_idx, stat)
-                for br_idx in cached_rev.get("bridges", set()):
-                    self.session.manual_review_bridge(br_idx, True)
+                self._apply_cached_reviews(self.session, cached_rev)
                 self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
 
             # 视口加载矢量标注
@@ -1320,64 +1400,31 @@ class MainWindow(QMainWindow):
     # ==============================================================
     # ================= 🌟 [人工复核误检消除与闭环联动] =============
     # ==============================================================
-    def _handle_ball_review_toggled(self, ball_index: int):
-        """处理焊点人工复核切换 (误检转合格 / 撤销恢复)"""
-        if not self.session.solder_records:
-            return
-
-        is_now_pass = self.session.toggle_ball_review(ball_index)
-        self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
-
-        # 缓存当前图像的复核记录，确保切图来回不丢失
-        cur_path = self.current_img_path
-        if cur_path not in self.batch_review_overrides:
-            self.batch_review_overrides[cur_path] = {"balls": {}, "bridges": set()}
-        if is_now_pass:
-            self.batch_review_overrides[cur_path]["balls"][ball_index] = "PASS"
+    @staticmethod
+    def _apply_cached_reviews(sess: InspectionSession, cached_rev: dict):
+        """将缓存的复核状态（含 PASS 真误检 与 IGNORED 软件误检）恢复到指定会话"""
+        for b_idx, stat in cached_rev.get("balls", {}).items():
+            sess.manual_review_ball(b_idx, stat)
+        bridges_rev = cached_rev.get("bridges", {})
+        if isinstance(bridges_rev, dict):
+            for br_idx, stat in bridges_rev.items():
+                sess.manual_review_bridge(br_idx, True, is_ignored=(stat == "IGNORED"))
         else:
-            self.batch_review_overrides[cur_path]["balls"].pop(ball_index, None)
+            for br_idx in bridges_rev:
+                sess.manual_review_bridge(br_idx, True, is_ignored=False)
 
-        # 同步双向桥连缓存状态
+    def _sync_review_ui_and_cache(self, status_msg: str = ""):
+        """同步当前会话复核状态至缓存字典并刷新画布、看板、表格与缩略图"""
+        cur_path = self.current_img_path
+        balls_map = {}
+        for r in self.session.solder_records:
+            if r.is_manually_reviewed and r.manual_status in ("PASS", "IGNORED"):
+                balls_map[r.index] = r.manual_status
+        bridges_map = {}
         for b_idx, b in enumerate(self.session.bridge_defects):
             if b.get("is_reviewed_pass", False):
-                self.batch_review_overrides[cur_path]["bridges"].add(b_idx)
-            else:
-                self.batch_review_overrides[cur_path]["bridges"].discard(b_idx)
-
-        # 联动视口图元、判定看板与明细表格
-        self.canvas.refresh_solder_items()
-        stats = self.session.get_summary_stats()
-        self.panel_result.update_summary(stats)
-        self.panel_defect_table.refresh_table()
-
-        # 同步更新当前缩略图胶卷卡片徽标状态
-        if 0 <= self.current_batch_index < len(self.thumbnail_bar.cards):
-            card_status = self.session.board_status
-            self.thumbnail_bar.set_item_status(self.current_batch_index, card_status)
-
-        action_name = "已排除误检 (标记合格)" if is_now_pass else "已撤销复核 (恢复为AI判决)"
-        self.lbl_status_msg.setText(
-            f"焊球 #{ball_index} {action_name} | 当前有效不良: {stats['total_ng_balls']} 处 | 已排除误检: {stats['manual_cleared_count']} 处"
-        )
-
-    def _handle_bridge_review_toggled(self, bridge_index: int):
-        """处理桥连短路缺陷人工复核 (误检排除 / 撤销恢复)"""
-        if not self.session.bridge_defects or bridge_index >= len(self.session.bridge_defects):
-            return
-
-        b = self.session.bridge_defects[bridge_index]
-        curr = b.get("is_reviewed_pass", False)
-        new_state = not curr
-        self.session.manual_review_bridge(bridge_index, new_state)
-        self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
-
-        cur_path = self.current_img_path
-        if cur_path not in self.batch_review_overrides:
-            self.batch_review_overrides[cur_path] = {"balls": {}, "bridges": set()}
-        if new_state:
-            self.batch_review_overrides[cur_path]["bridges"].add(bridge_index)
-        else:
-            self.batch_review_overrides[cur_path]["bridges"].discard(bridge_index)
+                bridges_map[b_idx] = "IGNORED" if b.get("is_ignored", False) else "PASS"
+        self.batch_review_overrides[cur_path] = {"balls": balls_map, "bridges": bridges_map}
 
         self.canvas.refresh_solder_items()
         stats = self.session.get_summary_stats()
@@ -1387,8 +1434,164 @@ class MainWindow(QMainWindow):
         if 0 <= self.current_batch_index < len(self.thumbnail_bar.cards):
             self.thumbnail_bar.set_item_status(self.current_batch_index, self.session.board_status)
 
-        action_name = "已排除桥连误检 (标记非短路)" if new_state else "已撤销复核 (恢复桥连判定)"
-        self.lbl_status_msg.setText(f"桥连短路缺陷 #{bridge_index + 1} {action_name}")
+        if status_msg:
+            self.lbl_status_msg.setText(
+                f"{status_msg} | 当前有效不良: {stats['total_ng_balls']} 处 | 已排除误检: {stats['manual_cleared_count']} 处"
+            )
+
+    def _handle_ball_review_mode(self, ball_index: int, mode: str):
+        """显式处理焊点复核模式: 'PASS'(真误检-报告显示) / 'IGNORED'(软件误检-报告隐藏) / 'RESTORE'(撤销)"""
+        if not self.session.solder_records:
+            return
+        applied = self.session.apply_ball_review(ball_index, mode)
+        self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
+        if applied == "IGNORED":
+            msg = f"焊球 #{ball_index} 已标记为软件误检 (非焊点/干扰，报告中不显示)"
+        elif applied == "PASS":
+            msg = f"焊球 #{ball_index} 已排除误检 (标记合格，报告中显示)"
+        else:
+            msg = f"焊球 #{ball_index} 已撤销复核 (恢复为AI判决)"
+        self._sync_review_ui_and_cache(msg)
+
+    def _handle_ball_review_toggled(self, ball_index: int):
+        """处理焊点人工复核切换 (误检转合格 / 撤销恢复)"""
+        if not self.session.solder_records:
+            return
+
+        is_now_pass = self.session.toggle_ball_review(ball_index)
+        self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
+        action_name = "已排除误检 (标记合格)" if is_now_pass else "已撤销复核 (恢复为AI判决)"
+        self._sync_review_ui_and_cache(f"焊球 #{ball_index} {action_name}")
+
+    def _handle_bridge_review_mode(self, bridge_index: int, mode: str):
+        """显式处理桥连复核模式: 'PASS' / 'IGNORED' / 'RESTORE'"""
+        if not self.session.bridge_defects or bridge_index >= len(self.session.bridge_defects):
+            return
+        if mode == "RESTORE":
+            self.session.manual_review_bridge(bridge_index, False, is_ignored=False)
+            msg = f"桥连 #{bridge_index + 1} 已撤销复核 (恢复判定)"
+        elif mode == "IGNORED":
+            self.session.manual_review_bridge(bridge_index, True, is_ignored=True)
+            msg = f"桥连 #{bridge_index + 1} 已标记为软件误检 (报告中不显示)"
+        else:
+            self.session.manual_review_bridge(bridge_index, True, is_ignored=False)
+            msg = f"桥连 #{bridge_index + 1} 已排除误检 (非短路桥连，报告中显示)"
+        self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
+        self._sync_review_ui_and_cache(msg)
+
+    def _handle_bridge_review_toggled(self, bridge_index: int):
+        """处理桥连短路缺陷人工复核 (误检排除 / 撤销恢复)"""
+        if not self.session.bridge_defects or bridge_index >= len(self.session.bridge_defects):
+            return
+
+        b = self.session.bridge_defects[bridge_index]
+        curr = b.get("is_reviewed_pass", False)
+        new_state = not curr
+        self.session.manual_review_bridge(bridge_index, new_state, is_ignored=False)
+        self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
+        msg = f"桥连 #{bridge_index + 1} {'已排除误检' if new_state else '已撤销复核'}"
+        self._sync_review_ui_and_cache(msg)
+
+    # ==============================================================
+    # ================= 🌟 [点选 + 框选智能补检] =====================
+    # ==============================================================
+    def _handle_supplement_toggled(self, enabled: bool):
+        if enabled and self.active_cv_mat is None:
+            QMessageBox.information(self, "提示", "请先加载待检 X 射线图像后再进入补检模式")
+            self.panel_control.set_supplement_active(False)
+            return
+        self.canvas.set_supplement_mode(enabled)
+        if enabled:
+            self.lbl_status_msg.setText("补检模式已开启：左键单击补检单颗焊球，或拉框批量补检区域（右键 / ESC 退出）")
+        else:
+            self.lbl_status_msg.setText("已退出补检模式")
+
+    def _apply_supplement_results(self, pred_results: list, source_desc: str):
+        if not pred_results:
+            self.lbl_status_msg.setText(f"{source_desc}：未发现新的漏检焊球")
+            return
+        added_items = self.session.add_supplemented_solders(
+            pred_results=pred_results,
+            ng_void_thresh=self.config.ng_void_threshold,
+            undersize_thresh=self.config.undersize_threshold,
+        )
+        if not added_items:
+            self.lbl_status_msg.setText(f"{source_desc}：候选位置与现有焊球重叠，未新增")
+            return
+
+        # 同步追加到批量结果缓存，确保切图与批量导出不丢失补检焊球
+        cur_path = self.current_img_path
+        if cur_path:
+            for p, res in self.batch_results.items():
+                if _same_file_path(p, cur_path) and isinstance(res, dict):
+                    res.setdefault("void_details", []).extend(added_items)
+                    break
+
+        self.canvas.load_inspection_overlay(
+            records=self.session.solder_records,
+            bridge_defects=self.session.bridge_defects,
+            view_mode=self.config.view_mode,
+            alpha=self.config.overlay_alpha,
+        )
+        stats = self.session.get_summary_stats()
+        self.panel_result.update_summary(stats)
+        self.panel_defect_table.load_data(self.session.solder_records)
+        if 0 <= self.current_batch_index < len(self.thumbnail_bar.cards):
+            self.thumbnail_bar.set_item_status(self.current_batch_index, self.session.board_status)
+        self.lbl_status_msg.setText(
+            f"{source_desc}：成功补检 {len(added_items)} 颗焊球 | 当前焊球总数: {stats['total_solders']}"
+        )
+
+    def _get_supplement_priors(self) -> tuple:
+        """提取当前整板已有有效焊球的标称半径与典型灰度中位数作为补检先验"""
+        import cv2
+        import numpy as np
+
+        valid_recs = [r for r in self.session.solder_records if not getattr(r, "is_ignored", False)]
+        nominal_r = float(np.median([r.radius for r in valid_recs])) if valid_recs else 15.0
+        ref_gray = None
+        if valid_recs and self.active_cv_mat is not None:
+            gray = cv2.cvtColor(self.active_cv_mat, cv2.COLOR_BGR2GRAY) if self.active_cv_mat.ndim == 3 else self.active_cv_mat
+            h_img, w_img = gray.shape[:2]
+            samples = []
+            for r in valid_recs[:80]:
+                xi, yi = int(round(r.cx)), int(round(r.cy))
+                if 0 <= xi < w_img and 0 <= yi < h_img:
+                    samples.append(float(gray[yi, xi]))
+            if samples:
+                ref_gray = float(np.median(samples))
+        return nominal_r, ref_gray
+
+    def _handle_supplement_point(self, cx: float, cy: float):
+        if self.active_cv_mat is None:
+            return
+        from backend.xray_void_seg import detect_single_solder_at_point
+
+        nominal_r, ref_gray = self._get_supplement_priors()
+        res = detect_single_solder_at_point(
+            self.active_cv_mat,
+            cx,
+            cy,
+            nominal_radius=nominal_r,
+            ref_solder_gray=ref_gray,
+        )
+        self._apply_supplement_results([res] if res else [], "单点补检")
+
+    def _handle_supplement_roi(self, roi_box: tuple):
+        if self.active_cv_mat is None:
+            return
+        from backend.xray_void_seg import detect_solders_in_roi
+
+        nominal_r, ref_gray = self._get_supplement_priors()
+        existing = [(r.cx, r.cy) for r in self.session.solder_records if not getattr(r, "is_ignored", False)]
+        results = detect_solders_in_roi(
+            self.active_cv_mat,
+            roi_box=roi_box,
+            existing_centers=existing,
+            nominal_radius=nominal_r,
+            ref_solder_gray=ref_gray,
+        )
+        self._apply_supplement_results(results, "框选补检")
 
     # ==============================================================
     # ================= 🌟 [动态阈值毫秒级重判] =====================
@@ -1426,10 +1629,7 @@ class MainWindow(QMainWindow):
                         cached_rev = rev_v
                         break
                 if cached_rev:
-                    for b_idx, stat in cached_rev.get("balls", {}).items():
-                        tmp.manual_review_ball(b_idx, stat)
-                    for br_idx in cached_rev.get("bridges", set()):
-                        tmp.manual_review_bridge(br_idx, True)
+                    self._apply_cached_reviews(tmp, cached_rev)
                     tmp.re_evaluate(ng_void_thresh, undersize_thresh)
 
                 self.thumbnail_bar.set_item_status(idx, tmp.board_status)
@@ -1540,10 +1740,7 @@ class MainWindow(QMainWindow):
                         break
 
                 if cached_rev:
-                    for b_idx, stat in cached_rev.get("balls", {}).items():
-                        tmp_sess.manual_review_ball(b_idx, stat)
-                    for br_idx in cached_rev.get("bridges", set()):
-                        tmp_sess.manual_review_bridge(br_idx, True)
+                    self._apply_cached_reviews(tmp_sess, cached_rev)
                     tmp_sess.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
 
                 preview_path = tmp_sess.inspected_image_path
@@ -1637,6 +1834,13 @@ class MainWindow(QMainWindow):
                     if not folder_name:
                         folder_name = "X射线 批量工件"
 
+                    user_product_name = (
+                        self.panel_control.get_product_name()
+                        if hasattr(self, "panel_control") and self.panel_control
+                        else ""
+                    )
+                    product_name = user_product_name or folder_name
+
                     # 注入当前判废门限参数
                     cur_params = self.param_panel.get_params() if hasattr(self, "param_panel") and self.param_panel else {}
                     v_th = cur_params.get("void_area_thresh", getattr(self.session, "void_thresh", 0.15))
@@ -1649,7 +1853,8 @@ class MainWindow(QMainWindow):
                     export_batch_inspection_pdf(
                         save_path=save_path,
                         batch_items=completed_items,
-                        batch_product_name=folder_name,
+                        batch_product_name=product_name,
+                        batch_folder_name=folder_name,
                         progress_callback=on_pdf_progress,
                     )
                     progress.close()
@@ -1700,6 +1905,12 @@ class MainWindow(QMainWindow):
                     stats["void_threshold"] = cur_params.get("void_area_thresh", getattr(self.session, "void_thresh", 0.15))
                     stats["reduction_threshold"] = cur_params.get("reduction_thresh", getattr(self.session, "reduction_thresh", 0.20))
 
+                    user_product_name = (
+                        self.panel_control.get_product_name()
+                        if hasattr(self, "panel_control") and self.panel_control
+                        else ""
+                    )
+
                     export_inspection_pdf(
                         save_path=save_path,
                         image_name=os.path.basename(self.current_img_path),
@@ -1708,6 +1919,7 @@ class MainWindow(QMainWindow):
                         preview_img_path=self.session.inspected_image_path,
                         image_path=self.current_img_path,
                         bridge_defects=self.session.bridge_defects,
+                        product_name=user_product_name or None,
                         progress_callback=on_single_pdf_progress,
                     )
                     progress.close()

@@ -145,22 +145,37 @@ class SolderBallRecord:
         self.is_user_hidden = False
 
         # 人工复核属性 (支持误检单点消除与审计追踪)
+        # manual_status 取值:
+        #   - "PASS": 真正的误检（如非短路桥连、空洞检测过大等），人工排除后判合格，在报告中显示
+        #   - "IGNORED": 软件误检（如非焊点/背景/过孔干扰），人工排除后不计入统计且不在报告中显示
         self.is_manually_reviewed = False
-        self.manual_status: Optional[str] = None  # 例如 "PASS"
+        self.manual_status: Optional[str] = None
         self.review_reason: str = ""
         self.review_timestamp: str = ""
 
     @property
+    def is_ignored(self) -> bool:
+        """是否为软件误检（非焊点/干扰误检，报告中隐藏且不计入统计）"""
+        return self.is_manually_reviewed and self.manual_status == "IGNORED"
+
+    @property
+    def is_reviewed_pass(self) -> bool:
+        """是否为人工复核排除误检判合格（报告中显示）"""
+        return self.is_manually_reviewed and self.manual_status == "PASS"
+
+    @property
     def final_is_ng(self) -> bool:
         """考虑人工复核覆盖后的最终不良判定"""
-        if self.is_manually_reviewed and self.manual_status == "PASS":
+        if self.is_ignored or self.is_reviewed_pass:
             return False
         return self.is_ng
 
     @property
     def final_status(self) -> str:
         """考虑人工复核覆盖后的单点最终结论"""
-        if self.is_manually_reviewed and self.manual_status == "PASS":
+        if self.is_ignored:
+            return "软件误检(已隐藏)"
+        if self.is_reviewed_pass:
             return "PASS (复核)"
         if self.is_bridge_cleared and not self.is_ng:
             return "PASS (桥连排除)"
@@ -246,6 +261,12 @@ class InspectionSession:
             )
             self.solder_records.append(record)
 
+        # 保存每个焊球校正前的真实物理面积（用于全量计算缺锡缩减率）
+        raw_areas = [
+            float(r.solder_area_px) if getattr(r, "solder_area_px", 0) and r.solder_area_px > 0 else (math.pi * (r.radius ** 2))
+            for r in self.solder_records
+        ]
+
         # 1.5 显示轮廓离群校正：个别焊球的径向梯度拟合会误锁定到焊球外围的暗晕/焊盘边缘，
         #     导致绘制轮廓明显大于真实焊球（如 11.jpg 中 +12%~+24% 的离群半径）。
         #     BGA 阵列焊球物理尺寸一致，故以全阵列中位半径为基准对【显示半径】做校正；
@@ -265,7 +286,18 @@ class InspectionSession:
 
         derive_bga_pin_names(self.solder_records)
 
-        # 2. 关联虚焊缺陷数据 (依赖原始检测索引 solder_index，须在按位号重排前完成)
+        # 2. 关联虚焊缺陷数据 (先为全量焊球计算相对基准面积的真实缺锡缩减率，再用后端超标明细精确覆盖)
+        insufficient_stats = result.get("insufficient_stats", {}) or {}
+        ref_area = float(insufficient_stats.get("reference_area") or 0.0)
+        if ref_area <= 0.0 and raw_areas:
+            from backend.xray_insufficient_detect import compute_reference_area
+            ref_area = compute_reference_area(np.array(raw_areas, dtype=np.float64), "trimmed_mean")
+        if ref_area > 0.0:
+            for rec, raw_a in zip(self.solder_records, raw_areas):
+                ratio = float(raw_a / ref_area)
+                rec.area_ratio = round(ratio, 4)
+                rec.reduction_percent = round(max(0.0, (1.0 - ratio) * 100.0), 1)
+
         insufficient_details = result.get("insufficient_details", [])
         for defect in insufficient_details:
             s_idx = defect.get("solder_index", -1)
@@ -339,10 +371,10 @@ class InspectionSession:
         self.re_evaluate(ng_void_thresh, undersize_thresh)
 
     def manual_review_ball(self, ball_index: int, new_status: Optional[str] = "PASS", reason: str = ""):
-        """人工复核单个焊球状态。若 new_status 为 None，则撤销复核恢复系统原始判定"""
+        """人工复核单个焊球状态。new_status 可为 'PASS'(真误检)、'IGNORED'(软件误检/非焊点) 或 None(撤销)"""
         if 1 <= ball_index <= len(self.solder_records):
             rec = self.solder_records[ball_index - 1]
-            if new_status is None:
+            if new_status is None or new_status == "RESTORE":
                 rec.is_manually_reviewed = False
                 rec.manual_status = None
                 rec.review_reason = ""
@@ -350,43 +382,75 @@ class InspectionSession:
             else:
                 rec.is_manually_reviewed = True
                 rec.manual_status = new_status
-                rec.review_reason = reason or "人工复核排除误检"
+                if reason:
+                    rec.review_reason = reason
+                elif new_status == "IGNORED":
+                    rec.review_reason = "软件误检 (非焊点/干扰)"
+                else:
+                    rec.review_reason = "人工复核排除误检"
                 import datetime
                 rec.review_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    def apply_ball_review(self, ball_index: int, mode: Optional[str], reason: str = "") -> Optional[str]:
+        """显式设置焊球复核模式: 'PASS' / 'IGNORED' / 'RESTORE'(或 None)"""
+        if not (1 <= ball_index <= len(self.solder_records)):
+            return None
+        rec = self.solder_records[ball_index - 1]
+        if mode is None or mode == "RESTORE":
+            self.manual_review_ball(ball_index, None)
+            if rec.is_bridge_cleared or getattr(rec, "bridge_indices", None):
+                for b_idx in getattr(rec, "bridge_indices", []):
+                    self.manual_review_bridge(b_idx, False, False)
+            return None
+        elif mode == "IGNORED":
+            self.manual_review_ball(ball_index, "IGNORED", reason)
+            # 若关联桥连的所有焊球均已被标记为非焊点，则同步将桥连标记为软件误检
+            for b_idx in getattr(rec, "bridge_indices", []):
+                if 0 <= b_idx < len(self.bridge_defects):
+                    b_balls = self.bridge_defects[b_idx].get("ball_indices", [])
+                    all_ignored = all(
+                        (1 <= bid <= len(self.solder_records) and self.solder_records[bid - 1].is_ignored)
+                        for bid in b_balls
+                    )
+                    if all_ignored:
+                        self.manual_review_bridge(b_idx, True, is_ignored=True)
+            return "IGNORED"
+        else:
+            self.manual_review_ball(ball_index, "PASS", reason)
+            if getattr(rec, "has_active_bridge", False) or getattr(rec, "bridge_indices", None):
+                for b_idx in getattr(rec, "bridge_indices", []):
+                    self.manual_review_bridge(b_idx, True, is_ignored=False)
+            return "PASS"
+
     def toggle_ball_review(self, ball_index: int, reason: str = "") -> bool:
-        """快速切换焊球复核状态（若未复核则标记为PASS，若已复核则撤销），返回切换后是否处于复核PASS状态"""
+        """快速切换焊球复核状态（若未复核则标记为PASS，若已复核则撤销），返回切换后是否处于复核状态"""
         if 1 <= ball_index <= len(self.solder_records):
             rec = self.solder_records[ball_index - 1]
-            is_reviewed = (rec.is_manually_reviewed and rec.manual_status == "PASS") or rec.is_bridge_cleared
+            is_reviewed = rec.is_reviewed_pass or rec.is_ignored or rec.is_bridge_cleared
             if is_reviewed:
-                # 撤销复核：恢复为初始AI判决
-                self.manual_review_ball(ball_index, None)
-                if rec.is_bridge_cleared or getattr(rec, "bridge_indices", None):
-                    for b_idx in getattr(rec, "bridge_indices", []):
-                        self.manual_review_bridge(b_idx, False)
+                self.apply_ball_review(ball_index, "RESTORE")
                 return False
             else:
-                # 排除误检：标记为合格PASS
-                self.manual_review_ball(ball_index, "PASS", reason)
-                if getattr(rec, "has_active_bridge", False) or getattr(rec, "bridge_indices", None):
-                    for b_idx in getattr(rec, "bridge_indices", []):
-                        self.manual_review_bridge(b_idx, True)
+                self.apply_ball_review(ball_index, "PASS", reason)
                 return True
         return False
 
-    def manual_review_bridge(self, bridge_index: int, is_cleared: bool = True):
-        """复核桥连短路缺陷 (标记为假短路/排除误检)"""
+    def manual_review_bridge(self, bridge_index: int, is_cleared: bool = True, is_ignored: bool = False):
+        """复核桥连短路缺陷 (is_ignored=True 表示软件误检/干扰误框，报告隐藏；False 表示真误检，报告显示)"""
         if 0 <= bridge_index < len(self.bridge_defects):
             self.bridge_defects[bridge_index]["is_reviewed_pass"] = is_cleared
+            self.bridge_defects[bridge_index]["is_ignored"] = bool(is_cleared and is_ignored)
 
     def re_evaluate(self, ng_void_thresh: float, undersize_thresh: float):
         """纯内存毫秒重算（支持算法判废与人工局部按需复核双轨融合）"""
         # 1. 搜集所有未被排除误检的有效桥连所关联的焊球
         active_bridge_ball_indices = set()
         active_bridge_count = 0
-        raw_bridge_count = len(self.bridge_defects)
+        raw_bridge_count = 0
         for b in self.bridge_defects:
+            if b.get("is_ignored", False):
+                continue
+            raw_bridge_count += 1
             if not b.get("is_reviewed_pass", False):
                 active_bridge_count += 1
                 for b_idx in b.get("ball_indices", []):
@@ -402,13 +466,17 @@ class InspectionSession:
             rec.is_bridge_cleared = (rec.is_bridge and not rec.has_active_bridge)
             rec.re_evaluate(ng_void_thresh, undersize_thresh)
 
+            # 软件误检（非焊点）彻底不参与板卡 NG/PASS 判定
+            if rec.is_ignored:
+                continue
+
             if rec.is_ng:
                 board_has_raw_ng = True
-                if not (rec.is_manually_reviewed and rec.manual_status == "PASS"):
+                if not rec.is_reviewed_pass:
                     board_has_active_ng = True
                     for r in rec.ng_reasons:
                         reasons_set.add(r)
-            elif rec.is_manually_reviewed or rec.is_bridge_cleared:
+            elif rec.is_reviewed_pass or rec.is_bridge_cleared:
                 board_has_raw_ng = True
 
         if active_bridge_count > 0:
@@ -429,35 +497,35 @@ class InspectionSession:
 
 
     def get_summary_stats(self) -> Dict[str, Any]:
-        """返回看板汇总统计（包含初检不良数、人工复核消除数及当前有效真实不良数）"""
-        total = len(self.solder_records)
-        raw_void_ng_count = sum(1 for r in self.solder_records if r.is_void_ng)
-        raw_insuff_count = sum(1 for r in self.solder_records if r.is_insufficient)
-        raw_bridge_count = len(self.bridge_defects)
-        raw_total_ng = sum(1 for r in self.solder_records if r.is_ng) + raw_bridge_count
+        """返回看板汇总统计（彻底剔除软件误检/非焊点，保留真误检用于审计追踪）"""
+        valid_records = [r for r in self.solder_records if not r.is_ignored]
+        valid_bridges = [b for b in self.bridge_defects if not b.get("is_ignored", False)]
 
-        # 人工排除统计 (按缺陷处数统计：单点焊球误检处数 + 桥连短路误检处数)
-        manual_cleared_balls = sum(
-            1 for r in self.solder_records
-            if r.is_manually_reviewed and r.manual_status == "PASS"
-        )
-        manual_cleared_bridges = sum(1 for b in self.bridge_defects if b.get("is_reviewed_pass", False))
+        total = len(valid_records)
+        raw_void_ng_count = sum(1 for r in valid_records if r.is_void_ng)
+        raw_insuff_count = sum(1 for r in valid_records if r.is_insufficient)
+        raw_bridge_count = len(valid_bridges)
+        raw_total_ng = sum(1 for r in valid_records if r.is_ng) + raw_bridge_count
+
+        # 人工排除统计 (仅统计报告中显示的真误检：单点焊球误检处数 + 桥连短路误检处数)
+        manual_cleared_balls = sum(1 for r in valid_records if r.is_reviewed_pass)
+        manual_cleared_bridges = sum(1 for b in valid_bridges if b.get("is_reviewed_pass", False))
         total_manual_cleared = manual_cleared_balls + manual_cleared_bridges
 
         # 当前有效真实不良数
         active_void_ng_count = sum(
-            1 for r in self.solder_records
-            if r.is_void_ng and not (r.is_manually_reviewed and r.manual_status == "PASS")
+            1 for r in valid_records
+            if r.is_void_ng and not r.is_reviewed_pass
         )
         active_insuff_count = sum(
-            1 for r in self.solder_records
-            if r.is_insufficient and not (r.is_manually_reviewed and r.manual_status == "PASS")
+            1 for r in valid_records
+            if r.is_insufficient and not r.is_reviewed_pass
         )
-        active_bridge_count = sum(1 for b in self.bridge_defects if not b.get("is_reviewed_pass", False))
-        active_total_ng_balls = sum(1 for r in self.solder_records if r.final_is_ng)
+        active_bridge_count = sum(1 for b in valid_bridges if not b.get("is_reviewed_pass", False))
+        active_total_ng_balls = sum(1 for r in valid_records if r.final_is_ng)
 
-        max_void = max((r.void_rate for r in self.solder_records), default=0.0)
-        max_reduct = max((r.reduction_percent for r in self.solder_records), default=0.0)
+        max_void = max((r.void_rate for r in valid_records), default=0.0)
+        max_reduct = max((r.reduction_percent for r in valid_records), default=0.0)
 
         return {
             "total_solders": total,
@@ -485,6 +553,77 @@ class InspectionSession:
             rec.is_user_hidden = not rec.is_user_hidden
             return rec.is_user_hidden
         return False
+
+    def add_supplemented_solders(
+        self,
+        pred_results: List[Dict[str, Any]],
+        ng_void_thresh: float,
+        undersize_thresh: float,
+        reference_area: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        将点选/框选补检出的焊球结果合并入当前会话，并自动重算缺锡率、空洞率与全局引脚位号。
+        返回实际新增（未与现有焊球重叠）的原始 PredictionResult 列表。
+        """
+        if not pred_results:
+            return []
+
+        existing_pts = [(r.cx, r.cy, r.radius) for r in self.solder_records]
+        med_r = float(np.median([r.radius for r in self.solder_records])) if self.solder_records else 15.0
+
+        # 确定基准面积用于计算补检焊球的缺锡缩减率
+        ref_area = float(reference_area or 0.0)
+        if ref_area <= 0.0 and self.raw_pipeline_result:
+            ref_area = float((self.raw_pipeline_result.get("insufficient_stats") or {}).get("reference_area") or 0.0)
+        if ref_area <= 0.0 and self.solder_records:
+            from backend.xray_insufficient_detect import compute_reference_area
+            raw_a = np.array([
+                float(r.solder_area_px) if getattr(r, "solder_area_px", 0) and r.solder_area_px > 0 else r.area
+                for r in self.solder_records if not r.is_ignored
+            ], dtype=np.float64)
+            ref_area = compute_reference_area(raw_a, "trimmed_mean")
+
+        added_items: List[Dict[str, Any]] = []
+        for item in pred_results:
+            sc = item.get("solder_circle", {})
+            cx, cy = float(sc.get("center", (0.0, 0.0))[0]), float(sc.get("center", (0.0, 0.0))[1])
+            rad = float(sc.get("radius", med_r))
+            if any(math.hypot(cx - ex, cy - ey) < max(6.0, min(rad, er) * 0.9) for ex, ey, er in existing_pts):
+                continue
+
+            new_idx = len(self.solder_records) + 1
+            solder_area_px = item.get("solder_area_px")
+            void_area_px = item.get("void_area_px")
+            rec = SolderBallRecord(
+                index=new_idx,
+                cx=cx,
+                cy=cy,
+                radius=rad,
+                void_circles=item.get("void_circle", []),
+                void_rate=float(item.get("void_rate", 0.0)),
+                confidence=float(item.get("confidence", 1.0)),
+                solder_area_px=solder_area_px,
+                void_area_px=void_area_px,
+            )
+            ball_area = float(solder_area_px) if solder_area_px and solder_area_px > 0 else rec.area
+            if ref_area > 0.0:
+                rec.area_ratio = round(ball_area / ref_area, 4)
+                rec.reduction_percent = round(max(0.0, (1.0 - rec.area_ratio) * 100.0), 1)
+            self.solder_records.append(rec)
+            existing_pts.append((cx, cy, rad))
+            added_items.append(item)
+
+        if added_items:
+            derive_bga_pin_names(self.solder_records)
+            self.solder_records.sort(key=_pin_sort_key)
+            for new_idx, rec in enumerate(self.solder_records, start=1):
+                old_fallback = f"#{rec.index}"
+                rec.index = new_idx
+                if not rec.pin_name or rec.pin_name == old_fallback:
+                    rec.pin_name = f"#{new_idx}"
+            self.re_evaluate(ng_void_thresh, undersize_thresh)
+
+        return added_items
 
     def reset_all_visibility(self):
         """恢复所有焊点的标注显示"""

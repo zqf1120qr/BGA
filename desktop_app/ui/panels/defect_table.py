@@ -30,6 +30,7 @@ class DefectTablePanel(QFrame):
     sig_ball_focus_requested = Signal(int)  # 请求视口聚焦焊球 (ball_index)
     sig_ball_selected = Signal(int)         # 表格选中焊球 (ball_index)
     sig_ball_review_toggled = Signal(int)   # 切换焊球复核状态 (ball_index)
+    sig_ball_review_mode = Signal(int, str) # 显式设置焊球复核模式 (ball_index, 'PASS'|'IGNORED'|'RESTORE')
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -101,7 +102,7 @@ class DefectTablePanel(QFrame):
         self.table.setColumnWidth(3, 48)   # 少锡幅度 (-xx.x%)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)  # 桥连短路 (自适应伸展占满剩余宽度)
         self.table.setColumnWidth(5, 60)   # 单点结论 (PASS/NG/PASS复核)
-        self.table.setColumnWidth(6, 66)   # 人工复核操作列
+        self.table.setColumnWidth(6, 86)   # 人工复核操作列 (一键误检/忽略)
         self.table.verticalHeader().setVisible(False)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # 常驻垂直滚动条槽位，杜绝切换过滤标签时因滚动条显隐导致“桥连”伸展列宽度跳动
@@ -137,11 +138,11 @@ class DefectTablePanel(QFrame):
 
 
     def refresh_table(self):
-        total_count = len(self.records)
+        total_count = sum(1 for r in self.records if not getattr(r, "is_ignored", False))
         active_ng_count = sum(1 for r in self.records if r.final_is_ng)
         reviewed_count = sum(
             1 for r in self.records
-            if (r.is_manually_reviewed and r.manual_status == "PASS") or r.is_bridge_cleared
+            if (r.is_manually_reviewed and r.manual_status in ("PASS", "IGNORED")) or r.is_bridge_cleared
         )
 
         self.btn_filter_all.setText(f"全部焊球 ({total_count})")
@@ -153,7 +154,7 @@ class DefectTablePanel(QFrame):
         elif self.filter_mode == "reviewed_only":
             filtered = [
                 r for r in self.records
-                if (r.is_manually_reviewed and r.manual_status == "PASS") or r.is_bridge_cleared
+                if (r.is_manually_reviewed and r.manual_status in ("PASS", "IGNORED")) or r.is_bridge_cleared
             ]
         else:
             filtered = list(self.records)
@@ -166,8 +167,9 @@ class DefectTablePanel(QFrame):
         bold_font.setBold(True)
 
         for row, rec in enumerate(filtered):
+            is_ignored = getattr(rec, "is_ignored", False)
             is_reviewed_pass = (rec.is_manually_reviewed and rec.manual_status == "PASS")
-            is_any_reviewed = is_reviewed_pass or (rec.is_bridge_cleared and not rec.final_is_ng)
+            is_any_reviewed = is_ignored or is_reviewed_pass or (rec.is_bridge_cleared and not rec.final_is_ng)
 
             # 1. 焊点引脚位号
             solder_area_px = getattr(rec, "solder_area_px", int(round(rec.area)))
@@ -310,13 +312,18 @@ class DefectTablePanel(QFrame):
             self.table.setItem(row, 4, item_bridge)
             self.table.setItem(row, 5, item_status)
 
-            # 7. 人工复核快捷操作列 (按需抽查排除误检 / 撤销恢复)
+            # 7. 人工复核快捷操作列 (一键直达：真误检 / 软件误检 / 撤销恢复)
             ball_idx = rec.index
             if rec.final_is_ng:
-                btn_action = QPushButton("排除误检")
-                btn_action.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_action.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                btn_action.setStyleSheet("""
+                action_box = QWidget()
+                action_layout = QHBoxLayout(action_box)
+                action_layout.setContentsMargins(2, 2, 2, 2)
+                action_layout.setSpacing(3)
+
+                btn_pass = QPushButton("误检")
+                btn_pass.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_pass.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                btn_pass.setStyleSheet("""
                     QPushButton {
                         background-color: #0c4a6e;
                         color: #38bdf8;
@@ -325,17 +332,41 @@ class DefectTablePanel(QFrame):
                         font-family: "Microsoft YaHei", sans-serif;
                         font-size: 10px;
                         font-weight: bold;
-                        padding: 1px 3px;
-                        margin: 2px;
+                        padding: 1px 4px;
                     }
                     QPushButton:hover {
                         background-color: #0284c7;
                         color: #ffffff;
                     }
                 """)
-                btn_action.setToolTip(f"点击一键将焊球 #{ball_idx} 标记为合格 (排除误检)")
-                btn_action.clicked.connect(lambda _, b=ball_idx: self.sig_ball_review_toggled.emit(b))
-                self.table.setCellWidget(row, 6, btn_action)
+                btn_pass.setToolTip(f"一键排除真误检 (将焊球 #{ball_idx} 标记合格，在报告中显示)")
+                btn_pass.clicked.connect(lambda _, b=ball_idx: self.sig_ball_review_mode.emit(b, "PASS"))
+
+                btn_ignore = QPushButton("忽略")
+                btn_ignore.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_ignore.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                btn_ignore.setStyleSheet("""
+                    QPushButton {
+                        background-color: #1e293b;
+                        color: #cbd5e1;
+                        border: 1px solid #475569;
+                        border-radius: 3px;
+                        font-family: "Microsoft YaHei", sans-serif;
+                        font-size: 10px;
+                        font-weight: bold;
+                        padding: 1px 4px;
+                    }
+                    QPushButton:hover {
+                        background-color: #475569;
+                        color: #ffffff;
+                    }
+                """)
+                btn_ignore.setToolTip(f"一键标记软件误检 (非焊点/过孔干扰，报告中隐藏且不计入统计)")
+                btn_ignore.clicked.connect(lambda _, b=ball_idx: self.sig_ball_review_mode.emit(b, "IGNORED"))
+
+                action_layout.addWidget(btn_pass)
+                action_layout.addWidget(btn_ignore)
+                self.table.setCellWidget(row, 6, action_box)
             elif is_any_reviewed:
                 btn_action = QPushButton("↺ 恢复")
                 btn_action.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -358,7 +389,7 @@ class DefectTablePanel(QFrame):
                     }
                 """)
                 btn_action.setToolTip(f"点击撤销复核，恢复焊球 #{ball_idx} 系统初始判定")
-                btn_action.clicked.connect(lambda _, b=ball_idx: self.sig_ball_review_toggled.emit(b))
+                btn_action.clicked.connect(lambda _, b=ball_idx: self.sig_ball_review_mode.emit(b, "RESTORE"))
                 self.table.setCellWidget(row, 6, btn_action)
             else:
                 self.table.setCellWidget(row, 6, None)
@@ -378,10 +409,8 @@ class DefectTablePanel(QFrame):
         ball_idx = item_id.data(Qt.ItemDataRole.UserRole)
         if 1 <= ball_idx <= len(self.records):
             rec = self.records[ball_idx - 1]
-            is_rev = (rec.is_manually_reviewed and rec.manual_status == "PASS") or (rec.is_bridge_cleared and not rec.final_is_ng)
-            # 正常合格焊球不弹出复核菜单 (杜绝误导)
-            if not rec.final_is_ng and not is_rev:
-                return
+            is_ignored = getattr(rec, "is_ignored", False)
+            is_rev = is_ignored or (rec.is_manually_reviewed and rec.manual_status == "PASS") or (rec.is_bridge_cleared and not rec.final_is_ng)
 
             menu = QMenu(self)
             menu.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -404,14 +433,23 @@ class DefectTablePanel(QFrame):
                     color: #38bdf8;
                 }
             """)
+            act_restore = None
+            act_pass = None
+            act_ignore = None
             if is_rev:
-                act = menu.addAction(f"↺ 撤销复核 (恢复焊球 #{ball_idx} 初始判定)")
+                act_restore = menu.addAction(f"↺ 撤销复核 (恢复焊球 #{ball_idx} 初始判定)")
             else:
-                act = menu.addAction(f"排除误检 (将焊球 #{ball_idx} 标记为合格)")
+                act_pass = menu.addAction(f"排除误检 (判定为合格 - 报告显示)")
+                act_ignore = menu.addAction(f"软件误检 (非焊点/干扰 - 报告隐藏)")
 
             chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-            if chosen:
-                self.sig_ball_review_toggled.emit(ball_idx)
+            if chosen is not None:
+                if chosen == act_restore:
+                    self.sig_ball_review_mode.emit(ball_idx, "RESTORE")
+                elif chosen == act_pass:
+                    self.sig_ball_review_mode.emit(ball_idx, "PASS")
+                elif chosen == act_ignore:
+                    self.sig_ball_review_mode.emit(ball_idx, "IGNORED")
 
 
     def select_ball(self, ball_index: int):

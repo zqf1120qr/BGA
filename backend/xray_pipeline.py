@@ -384,7 +384,7 @@ def inspect_bga_insufficient(
     weights_path: str,
     conf_threshold: Optional[float] = None,
     undersize_threshold: float = 0.20,     # 面积比基准小 20% 以上判为虚焊 (默认 20%)
-    reference_mode: str = "mean",          # 基准模式: "mean" (算术均值) 或 "median" (稳健中位数)
+    reference_mode: str = "trimmed_mean",  # 基准模式: "trimmed_mean"(核心均值) / "median"(中位数) / "mean"(全量均值)
     device: str = "0",
     save_debug_image: bool = False,
     debug_output_dir: Optional[str] = None,
@@ -493,7 +493,7 @@ def inspect_bga_comprehensive(
     conf_threshold: Optional[float] = None,
     ng_void_threshold: float = 0.25,     # 气泡超标门槛 (默认 25%)
     undersize_threshold: float = 0.20,   # 虚焊面积缩减门槛 (默认 20%)
-    area_reference_mode: str = "mean",    # 虚焊基准模式: "mean" 或 "median"
+    area_reference_mode: str = "trimmed_mean",    # 虚焊基准模式: "mean" 或 "median"
     device: str = "0",
     save_debug_image: bool = False,
     debug_output_dir: Optional[str] = None,
@@ -665,7 +665,7 @@ def inspect_bga(
     conf_threshold: Optional[float] = None,
     ng_void_threshold: float = 0.25,
     undersize_threshold: float = 0.20,
-    area_reference_mode: str = "mean",
+    area_reference_mode: str = "trimmed_mean",
     device: str = "0",
     save_debug_image: bool = False,
     debug_output_dir: Optional[str] = None,

@@ -31,6 +31,8 @@ from desktop_app.core.inspection_manager import SolderBallRecord
 from desktop_app.utils.defect_renderer import render_defect_only_preview
 
 FONT_NAME = "Helvetica"
+# 报告中送检工件的计量单位（如：件 / 颗 / 块，集中配置便于按甲方要求调整）
+BOARD_UNIT = "件"
 
 
 from reportlab.platypus.flowables import Flowable
@@ -198,6 +200,8 @@ def _build_batch_xray_cover_flowables(
     styles: Dict[str, Any],
     font_name: str,
     overview_key: str = "bga_batch_overview",
+    folder_name: str = "/",
+    void_threshold: Optional[float] = None,
 ) -> list:
     """
     构建批量报告的封面/总览页: 100% 遵照优化后的《X 射线检测报告》标准格式
@@ -254,28 +258,34 @@ def _build_batch_xray_cover_flowables(
     def _c_ng(t): return Paragraph(f"<font color='#dc2626'><b>{t}</b></font>", styles["cell_center"])
     def _c_head(t): return Paragraph(f"<font color='#ffffff'><b>{t}</b></font>", styles["header_white"])
 
-    # (不)符合要求列中只填纯片数或“/”，不要括号其他内容
-    v_pass_str = f"{pass_void_boards} 片"
-    v_ng_str = f"{ng_void_boards} 片"
+    # (不)符合要求列中只填纯数量或“/”，不要括号其他内容
+    v_pass_str = f"{pass_void_boards} {BOARD_UNIT}"
+    v_ng_str = f"{ng_void_boards} {BOARD_UNIT}"
 
-    b_pass_str = f"{pass_bridge_boards} 片"
-    b_ng_str = f"{ng_bridge_boards} 片"
+    b_pass_str = f"{pass_bridge_boards} {BOARD_UNIT}"
+    b_ng_str = f"{ng_bridge_boards} {BOARD_UNIT}"
 
-    i_pass_str = f"{pass_insuff_boards} 片"
-    i_ng_str = f"{ng_insuff_boards} 片"
+    i_pass_str = f"{pass_insuff_boards} {BOARD_UNIT}"
+    i_ng_str = f"{ng_insuff_boards} {BOARD_UNIT}"
 
     # 综合结论文字 (加粗标题，内容缩进，列表圆形 ●)
     now_str = datetime.datetime.now().strftime("%Y年%m月%d日")
     is_all_pass = (ng_boards == 0)
-    concl_verdict = f"<font color='#16a34a'><b>PASS 全部合格 (综合合格率: {pass_rate:.1f}%)</b></font>" if is_all_pass else f"<font color='#dc2626'><b>NG 检出缺陷 (合格 {pass_boards} 片 / 不良 {ng_boards} 片，综合合格率: {pass_rate:.1f}%)</b></font>"
+    concl_verdict = f"<font color='#16a34a'><b>PASS 全部合格 (综合合格率: {pass_rate:.1f}%)</b></font>" if is_all_pass else f"<font color='#dc2626'><b>NG 检出缺陷 (合格 {pass_boards} {BOARD_UNIT} / 不良 {ng_boards} {BOARD_UNIT}，综合合格率: {pass_rate:.1f}%)</b></font>"
+
+    # 动态读取软件中设置的空洞要求指标
+    raw_v_thresh = void_threshold
+    if raw_v_thresh is None and batch_items:
+        raw_v_thresh = batch_items[0].get("summary_stats", {}).get("void_threshold")
+    v_thresh_pct = float(raw_v_thresh if raw_v_thresh is not None else 0.15) * 100.0
 
     conclusion_html = (
         f"<font size='9.5'><b>【检验结论】</b></font><br/>"
-        f"&nbsp;&nbsp;&nbsp;&nbsp;本次共送检 X射线 工件 <b>{total_boards}</b> 片，受检焊球 <b>{total_solders}</b> 点。<br/>"
+        f"&nbsp;&nbsp;&nbsp;&nbsp;本次共送检 X射线 工件 <b>{total_boards}</b> {BOARD_UNIT}，受检焊球 <b>{total_solders}</b> 点。<br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;经 X 射线智能算法综合检测与人工复核审计：<br/>"
-        f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>空洞缺陷：</b>合格 {pass_void_boards} 片，超标不良 {ng_void_boards} 片 (累计检出超标焊球 {total_void_ng} 处)；<br/>"
-        f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>桥连短路：</b>合格 {pass_bridge_boards} 片，短路不良 {ng_bridge_boards} 片 (累计检出桥连短路 {total_bridge} 对)；<br/>"
-        f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>虚焊少锡：</b>合格 {pass_insuff_boards} 片，少锡不良 {ng_insuff_boards} 片 (累计检出少锡缩减 {total_insuff} 处)；<br/>"
+        f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>空洞缺陷：</b>合格 {pass_void_boards} {BOARD_UNIT}，超标不良 {ng_void_boards} {BOARD_UNIT} (累计检出超标焊球 {total_void_ng} 处)；<br/>"
+        f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>桥连短路：</b>合格 {pass_bridge_boards} {BOARD_UNIT}，短路不良 {ng_bridge_boards} {BOARD_UNIT} (累计检出桥连短路 {total_bridge} 对)；<br/>"
+        f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>虚焊少锡：</b>合格 {pass_insuff_boards} {BOARD_UNIT}，少锡不良 {ng_insuff_boards} {BOARD_UNIT} (累计检出少锡缩减 {total_insuff} 处)；<br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>人工复核：</b>共确认排除误检 {total_cleared} 处。<br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;<b>批次综合判定结果：{concl_verdict}</b><br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;<font color='#64748b'><i>(注：锡球状态、偏移、焊球间隙、透锡率及多余物指标本次检验免检/不适用，统一标注为“/”)</i></font>"
@@ -287,15 +297,15 @@ def _build_batch_xray_cover_flowables(
         # 行 1
         [_c_bold("产品名称"), Paragraph(f"<b>{batch_title}</b>", styles["cell_bold_center"]), _c_bold("产品编号"), _c_center("/")],
         # 行 2: 送检数量居中，不加焊球数量 (跨 1~3)
-        [_c_bold("送检数量"), _c_center(f"{total_boards} 片"), "", ""],
-        # 行 3: 送检位号居中 (跨 1~3)
-        [_c_bold("送检位号"), _c_center("/"), "", ""],
+        [_c_bold("送检数量"), _c_center(f"{total_boards} {BOARD_UNIT}"), "", ""],
+        # 行 3: 送检位号居中 (跨 1~3)，显示文件夹名称
+        [_c_bold("送检位号"), _c_center(folder_name or "/"), "", ""],
         # 行 4: 分隔行
         ["", "", "", ""],
         # 行 5: 检验项目表头 (纯白字体)
         [_c_head("检验项目"), _c_head("要求指标"), _c_head("符合要求"), _c_head("不符合要求")],
-        # 行 6~13: 8 项指标 (纯片数或 /)
-        [_c_bold("空洞"), _c_center("≤25%"), _c_pass(v_pass_str), _c_ng(v_ng_str) if ng_void_boards > 0 else _c_center(v_ng_str)],
+        # 行 6~13: 8 项指标 (纯数量或 /)
+        [_c_bold("空洞"), _c_center(f"≤{v_thresh_pct:.1f}%"), _c_pass(v_pass_str), _c_ng(v_ng_str) if ng_void_boards > 0 else _c_center(v_ng_str)],
         [_c_bold("桥连"), _c_center("无桥连"), _c_pass(b_pass_str), _c_ng(b_ng_str) if ng_bridge_boards > 0 else _c_center(b_ng_str)],
         [_c_bold("锡球状态"), _c_center("锡球无缺失，大小均匀一致"), _c_center("/"), _c_center("/")],
         [_c_bold("虚焊"), _c_center("无虚焊"), _c_pass(i_pass_str), _c_ng(i_ng_str) if ng_insuff_boards > 0 else _c_center(i_ng_str)],
@@ -466,6 +476,7 @@ def _build_single_item_flowables(
     bookmark_key: Optional[str] = None,
     back_to_overview_key: Optional[str] = None,
     bridge_defects: Optional[List[Dict[str, Any]]] = None,
+    product_name: Optional[str] = None,
 ) -> list:
     """
     构建单个工件图像的质检报告页流元素:
@@ -506,18 +517,22 @@ def _build_single_item_flowables(
         flowables.append(Paragraph("X射线检测分析报告单", styles["title"]))
         flowables.append(Spacer(1, 3))
 
+    # 剔除软件误检（非焊点/干扰），确保其彻底不进入报告统计、清单与判定
+    valid_records = [r for r in records if not getattr(r, "is_ignored", False)]
+    valid_bridges = [b for b in (bridge_defects or []) if not b.get("is_ignored", False)]
+
     # 原始初检数据计算 (算法初始检出指标，不受人工复核扣减影响)
     raw_v_ng = summary_stats.get("raw_void_ng_count")
     if raw_v_ng is None:
-        raw_v_ng = sum(1 for r in records if r.is_void_ng)
+        raw_v_ng = sum(1 for r in valid_records if r.is_void_ng)
 
     raw_b_ng = summary_stats.get("raw_bridge_count")
     if raw_b_ng is None:
-        raw_b_ng = len(bridge_defects) if bridge_defects is not None else summary_stats.get("bridge_count", 0)
+        raw_b_ng = len(valid_bridges) if bridge_defects is not None else summary_stats.get("bridge_count", 0)
 
     raw_i_ng = summary_stats.get("raw_insuff_count")
     if raw_i_ng is None:
-        raw_i_ng = sum(1 for r in records if r.is_insufficient)
+        raw_i_ng = sum(1 for r in valid_records if r.is_insufficient)
 
     # 人工复核后实际剩余 NG 统计
     final_void_ng = summary_stats.get("void_ng_count", 0)
@@ -526,7 +541,7 @@ def _build_single_item_flowables(
 
     # 判定颜色与精炼文本设定
     # 初判: 原始算法检测指标是否存在任何缺陷
-    initial_has_defect = (raw_v_ng > 0 or raw_b_ng > 0 or raw_i_ng > 0) or any(r.is_ng for r in records)
+    initial_has_defect = (raw_v_ng > 0 or raw_b_ng > 0 or raw_i_ng > 0) or any(r.is_ng for r in valid_records)
     is_final_pass = str(board_status).startswith("PASS")
 
     # 系统初判: 只填 "NG 不良" 或 "PASS 合格"
@@ -557,7 +572,7 @@ def _build_single_item_flowables(
     t0_data = [
         [
             Paragraph("<b>产品名称:</b>", styles["cell_bold"]),
-            Paragraph(image_name, styles["cell"]),
+            Paragraph(product_name or image_name, styles["cell"]),
             Paragraph("<b>批次号:</b>", styles["cell_bold"]),
             Paragraph("/", styles["cell"]),
             Paragraph("<b>产品编号:</b>", styles["cell_bold"]),
@@ -565,7 +580,7 @@ def _build_single_item_flowables(
         ],
         [
             Paragraph("<b>送检位号:</b>", styles["cell_bold"]),
-            Paragraph("/", styles["cell"]),
+            Paragraph(image_name, styles["cell"]),
             Paragraph("<b>检测模式:</b>", styles["cell_bold"]),
             Paragraph("全项综合检测 (空洞+连锡+虚焊)", styles["cell"]),
             Paragraph("<b>系统初判</b>", styles["cell_bold_center"]),
@@ -640,7 +655,7 @@ def _build_single_item_flowables(
     # 4.1 表格 A: 【系统初判指标统计】(4x4, 纯白表头，显示算法初检原始指标，未检测填 /)
     flowables.append(Paragraph("【系统初判指标统计】", styles["h2"]))
     t_sys_data = [
-        [_th_w("空洞超标"), _th_w("桥连短路"), _th_w("虚焊少锡"), _th_w("锡球状态")],
+        [_th_w("空洞"), _th_w("桥连"), _th_w("虚焊"), _th_w("锡球状态")],
         [
             Paragraph(f"<font color='{col_v}'><b>{raw_v_ng} 处</b></font>", styles["cell_center"]),
             Paragraph(f"<font color='{col_b}'><b>{raw_b_ng} 对</b></font>", styles["cell_center"]),
@@ -670,7 +685,7 @@ def _build_single_item_flowables(
     # 4.2 表格 B: 【人工复判指标统计】(4x4, 纯白表头，显示人工复核排除后的当前有效指标，未检测填 /)
     flowables.append(Paragraph("【人工复判指标统计】", styles["h2"]))
     t_man_data = [
-        [_th_w("空洞超标"), _th_w("桥连短路"), _th_w("虚焊少锡"), _th_w("锡球状态")],
+        [_th_w("空洞"), _th_w("桥连"), _th_w("虚焊"), _th_w("锡球状态")],
         [
             Paragraph(f"<font color='{col_f_v}'><b>{final_void_ng} 处</b></font>", styles["cell_center"]),
             Paragraph(f"<font color='{col_f_b}'><b>{final_bridge_ng} 对</b></font>", styles["cell_center"]),
@@ -743,89 +758,31 @@ def _build_single_item_flowables(
         except Exception as e:
             print(f"[WARN] 无法嵌入 PDF 图像 {preview_img_path}: {e}")
 
-    # 6. 【不良与复核焊点明细清单】
-    flowables.append(Paragraph("【不良与复核焊点明细清单】", styles["h2"]))
-    defect_records = [
-        r for r in records
-        if r.final_is_ng or (r.is_manually_reviewed and r.manual_status == "PASS") or getattr(r, "is_bridge_cleared", False)
+    # 6. 【自动检测与人工复核焊点明细清单】
+    flowables.append(Paragraph("【自动检测与人工复核焊点明细清单】", styles["h2"]))
+    ng_records = [r for r in valid_records if r.final_is_ng]
+    reviewed_records = [
+        r for r in valid_records
+        if not r.final_is_ng and (
+            (r.is_manually_reviewed and r.manual_status == "PASS")
+            or getattr(r, "is_bridge_cleared", False)
+        )
     ]
 
     # 检查是否存在已复核排除但未匹配到焊球的独立桥连缺陷
     extra_reviewed_bridges = []
-    if bridge_defects:
-        all_matched_ball_ids = {r.index for r in defect_records}
-        for b_idx, b in enumerate(bridge_defects, start=1):
+    if valid_bridges:
+        all_matched_ball_ids = {r.index for r in ng_records} | {r.index for r in reviewed_records}
+        for b_idx, b in enumerate(valid_bridges, start=1):
             if b.get("is_reviewed_pass", False):
                 b_balls = b.get("ball_indices", [])
                 if not any(bid in all_matched_ball_ids for bid in b_balls):
                     extra_reviewed_bridges.append((b_idx, b))
 
-    if defect_records or extra_reviewed_bridges:
+    if ng_records or reviewed_records or extra_reviewed_bridges:
         defect_data = [
             [_th_w("引脚位号"), _th_w("中心坐标(X, Y)"), _th_w("空洞占比"), _th_w("少锡缩减"), _th_w("桥连短路"), _th_w("初始原因"), _th_w("最终结论")]
         ]
-        max_show = 150
-        records_to_show = defect_records[:max_show]
-        for r in records_to_show:
-            is_ball_rev_pass = (r.is_manually_reviewed and r.manual_status == "PASS")
-            is_bridge_cleared = (getattr(r, "is_bridge_cleared", False) and not r.final_is_ng)
-            is_cleared = is_ball_rev_pass or is_bridge_cleared
-
-            concl = "已排除误检(PASS)" if is_cleared else "NG 不良"
-            rcx = float(r.cx) if r.cx is not None else 0.0
-            rcy = float(r.cy) if r.cy is not None else 0.0
-            r_void = float(r.void_rate) if r.void_rate is not None else 0.0
-            r_reduct = float(r.reduction_percent) if r.reduction_percent is not None else 0.0
-
-            # 桥连短路列
-            if getattr(r, "has_active_bridge", False):
-                bridge_str = "桥连短路NG"
-            elif getattr(r, "is_bridge_cleared", False):
-                bridge_str = "桥连排除"
-            elif r.is_bridge:
-                bridge_str = "桥连短路NG"
-            else:
-                bridge_str = "正常"
-
-            # 初始原因列
-            if r.ng_reasons:
-                reason_str = ", ".join(r.ng_reasons)
-            elif getattr(r, "is_bridge_cleared", False):
-                reason_str = "桥连短路 (已排除)"
-            elif r.is_manually_reviewed and r.review_reason:
-                reason_str = r.review_reason
-            else:
-                reason_str = "异常 (已复核)" if is_cleared else "异常"
-
-            pin_str = f"{r.pin_name} (#{r.index})" if getattr(r, 'pin_name', '') and r.pin_name != f"#{r.index}" else f"#{r.index}"
-            defect_data.append([
-                pin_str,
-                f"({rcx:.1f}, {rcy:.1f})",
-                f"{r_void * 100:.1f}%",
-                f"-{r_reduct:.1f}%" if r_reduct > 0 else "0.0%",
-                bridge_str,
-                reason_str,
-                concl,
-            ])
-
-        # 追加未匹配到焊球的独立排除桥连缺陷
-        for b_idx, b in extra_reviewed_bridges:
-            rx, ry, rw, rh = b.get("roi_box", (0, 0, 0, 0))
-            defect_data.append([
-                f"桥连#{b_idx}",
-                f"({rx:.1f}, {ry:.1f})",
-                "/",
-                "/",
-                "桥连排除",
-                "焊膏粘连桥连 (已排除)",
-                "已排除误检(PASS)",
-            ])
-
-        t_defect = Table(
-            defect_data,
-            colWidths=[2.0 * cm, 2.6 * cm, 2.1 * cm, 2.1 * cm, 2.1 * cm, 4.1 * cm, 3.0 * cm],
-            repeatRows=1,
-        )
         t_defect_style = [
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#475569")),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
@@ -835,20 +792,102 @@ def _build_single_item_flowables(
             ("TOPPADDING", (0, 0), (-1, -1), 2),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
         ]
-        row_i = 1
-        for r in records_to_show:
-            is_ball_rev_pass = (r.is_manually_reviewed and r.manual_status == "PASS")
-            is_bridge_cleared = (getattr(r, "is_bridge_cleared", False) and not r.final_is_ng)
-            if is_ball_rev_pass or is_bridge_cleared:
-                t_defect_style.append(("BACKGROUND", (0, row_i), (-1, row_i), colors.HexColor("#cffafe")))
+
+        def _format_record_row(r: SolderBallRecord, is_cleared: bool) -> list:
+            concl = "已排除误检(PASS)" if is_cleared else "NG 不良"
+            rcx = float(r.cx) if r.cx is not None else 0.0
+            rcy = float(r.cy) if r.cy is not None else 0.0
+            r_void = float(r.void_rate) if r.void_rate is not None else 0.0
+            r_reduct = float(r.reduction_percent) if r.reduction_percent is not None else 0.0
+
+            if getattr(r, "has_active_bridge", False):
+                bridge_str = "桥连短路NG"
+            elif getattr(r, "is_bridge_cleared", False):
+                bridge_str = "桥连排除"
+            elif r.is_bridge:
+                bridge_str = "桥连短路NG"
             else:
+                bridge_str = "正常"
+
+            if r.ng_reasons:
+                reason_str = ", ".join(r.ng_reasons)
+            elif getattr(r, "is_bridge_cleared", False):
+                reason_str = "桥连短路 (已排除)"
+            elif r.is_manually_reviewed and r.review_reason:
+                reason_str = r.review_reason
+            else:
+                reason_str = "异常 (已复核)" if is_cleared else "异常"
+
+            pin_str = f"{r.pin_name} (#{r.index})" if getattr(r, "pin_name", "") and r.pin_name != f"#{r.index}" else f"#{r.index}"
+            return [
+                pin_str,
+                f"({rcx:.1f}, {rcy:.1f})",
+                f"{r_void * 100:.1f}%",
+                f"-{r_reduct:.1f}%" if r_reduct > 0 else "0.0%",
+                bridge_str,
+                reason_str,
+                concl,
+            ]
+
+        max_show = 150
+        ng_to_show = ng_records[:max_show]
+        rem_quota = max(0, max_show - len(ng_to_show))
+        rev_to_show = reviewed_records[:rem_quota]
+        row_i = 1
+
+        # 上方：自动检测 NG 焊点
+        if ng_to_show:
+            defect_data.append([
+                Paragraph(f"<font color='#991b1b'><b>▼ 自动检测 NG 焊点 ({len(ng_records)} 处)</b></font>", styles["cell_bold"]),
+                "", "", "", "", "", "",
+            ])
+            t_defect_style.extend([
+                ("SPAN", (0, row_i), (-1, row_i)),
+                ("BACKGROUND", (0, row_i), (-1, row_i), colors.HexColor("#fee2e2")),
+                ("ALIGN", (0, row_i), (-1, row_i), "LEFT"),
+            ])
+            row_i += 1
+            for r in ng_to_show:
+                defect_data.append(_format_record_row(r, is_cleared=False))
                 t_defect_style.append(("BACKGROUND", (0, row_i), (-1, row_i), colors.HexColor("#fff1f2")))
-            row_i += 1
+                row_i += 1
 
-        for _ in extra_reviewed_bridges:
-            t_defect_style.append(("BACKGROUND", (0, row_i), (-1, row_i), colors.HexColor("#cffafe")))
+        # 下方：人工复检焊点
+        total_rev_count = len(reviewed_records) + len(extra_reviewed_bridges)
+        if rev_to_show or extra_reviewed_bridges:
+            defect_data.append([
+                Paragraph(f"<font color='#0e7490'><b>▼ 人工复检焊点 ({total_rev_count} 处)</b></font>", styles["cell_bold"]),
+                "", "", "", "", "", "",
+            ])
+            t_defect_style.extend([
+                ("SPAN", (0, row_i), (-1, row_i)),
+                ("BACKGROUND", (0, row_i), (-1, row_i), colors.HexColor("#a5f3fc")),
+                ("ALIGN", (0, row_i), (-1, row_i), "LEFT"),
+            ])
             row_i += 1
+            for r in rev_to_show:
+                defect_data.append(_format_record_row(r, is_cleared=True))
+                t_defect_style.append(("BACKGROUND", (0, row_i), (-1, row_i), colors.HexColor("#cffafe")))
+                row_i += 1
+            for b_idx, b in extra_reviewed_bridges:
+                rx, ry, rw, rh = b.get("roi_box", (0, 0, 0, 0))
+                defect_data.append([
+                    f"桥连#{b_idx}",
+                    f"({rx:.1f}, {ry:.1f})",
+                    "/",
+                    "/",
+                    "桥连排除",
+                    "焊膏粘连桥连 (已排除)",
+                    "已排除误检(PASS)",
+                ])
+                t_defect_style.append(("BACKGROUND", (0, row_i), (-1, row_i), colors.HexColor("#cffafe")))
+                row_i += 1
 
+        t_defect = Table(
+            defect_data,
+            colWidths=[2.0 * cm, 2.6 * cm, 2.1 * cm, 2.1 * cm, 2.1 * cm, 4.1 * cm, 3.0 * cm],
+            repeatRows=1,
+        )
         t_defect.setStyle(TableStyle(t_defect_style))
         flowables.append(t_defect)
     else:
@@ -882,6 +921,7 @@ def export_inspection_pdf(
     preview_img_path: str | None = None,
     image_path: str | None = None,
     bridge_defects: List[Dict[str, Any]] | None = None,
+    product_name: Optional[str] = None,
     progress_callback: Optional[Any] = None,
 ):
     """单张图像质检报告导出为 PDF (100% 遵照定制单片模板规范)"""
@@ -928,6 +968,7 @@ def export_inspection_pdf(
         font_name=font_name,
         bookmark_key="bga_single_overview",
         bridge_defects=bridge_defects,
+        product_name=product_name,
     )
 
     if progress_callback:
@@ -948,6 +989,7 @@ def export_batch_inspection_pdf(
     batch_items: List[Dict[str, Any]],
     batch_summary: Optional[Dict[str, Any]] = None,
     batch_product_name: Optional[str] = None,
+    batch_folder_name: Optional[str] = None,
     progress_callback: Optional[Any] = None,
 ):
     """
@@ -974,8 +1016,8 @@ def export_batch_inspection_pdf(
 
     story = []
 
-    # 1. 确定产品名称 (文件夹名)
-    folder_name = batch_product_name
+    # 1. 确定文件夹名称 (用于总报告页“送检位号”) 与 统一产品名称
+    folder_name = batch_folder_name
     if not folder_name and batch_items:
         first_img = batch_items[0].get("image_path", "")
         if first_img:
@@ -983,7 +1025,9 @@ def export_batch_inspection_pdf(
             if parent_dir:
                 folder_name = parent_dir
     if not folder_name:
-        folder_name = "X射线 批量送检板卡"
+        folder_name = "/"
+
+    unified_product_name = batch_product_name or (folder_name if folder_name != "/" else "X射线 批量送检板卡")
 
     overview_key = "bga_batch_overview"
     list_key = "bga_batch_item_list"
@@ -992,11 +1036,12 @@ def export_batch_inspection_pdf(
     # 🌟 第一部分：封面/总览页 (100% 遵照优化版《X 射线检测报告》)
     # ==============================================================
     cover_flowables = _build_batch_xray_cover_flowables(
-        batch_title=folder_name,
+        batch_title=unified_product_name,
         batch_items=batch_items,
         styles=styles,
         font_name=font_name,
         overview_key=overview_key,
+        folder_name=folder_name,
     )
     story.extend(cover_flowables)
 
@@ -1056,6 +1101,7 @@ def export_batch_inspection_pdf(
             bookmark_key=f"bga_item_{idx}",
             back_to_overview_key=list_key,
             bridge_defects=bridge_defects,
+            product_name=unified_product_name,
         )
         story.extend(item_flowables)
 

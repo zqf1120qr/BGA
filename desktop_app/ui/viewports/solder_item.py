@@ -30,6 +30,7 @@ class SolderBallGraphicsItem(QGraphicsItem):
         on_hover_enter_callback: Optional[Callable[[SolderBallRecord, QPointF], None]] = None,
         on_hover_leave_callback: Optional[Callable[[], None]] = None,
         on_review_toggled_callback: Optional[Callable[[int], None]] = None,
+        on_review_mode_callback: Optional[Callable[[int, str], None]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -38,6 +39,7 @@ class SolderBallGraphicsItem(QGraphicsItem):
         self.on_hover_enter = on_hover_enter_callback
         self.on_hover_leave = on_hover_leave_callback
         self.on_review_toggled = on_review_toggled_callback
+        self.on_review_mode = on_review_mode_callback
 
 
         # 视口渲染参数
@@ -98,9 +100,14 @@ class SolderBallGraphicsItem(QGraphicsItem):
         
         # 3. 确定轮廓笔刷颜色与线宽
         alpha_int = int(self.alpha_factor * 255)
+        is_ignored = getattr(self.record, "is_ignored", False)
         is_reviewed_pass = (self.record.is_manually_reviewed and self.record.manual_status == "PASS") or (self.record.is_bridge_cleared and not self.record.final_is_ng)
-        
-        if is_reviewed_pass:
+
+        if is_ignored:
+            # 软件误检 (非焊点/干扰)：极淡灰色虚线，提示已排除且不入报告
+            pen_color = QColor(148, 163, 184, 95 if not self.is_hovered else 180)
+            pen_width = 1.1 if not self.is_hovered else 1.8
+        elif is_reviewed_pass:
             # 人工复核合格 (排除误检)：专属电光青蓝轮廓 (#06b6d4)
             pen_color = QColor(
                 DefectColors.REVIEW_PASS_COLOR.red(),
@@ -167,8 +174,11 @@ class SolderBallGraphicsItem(QGraphicsItem):
             painter.drawLine(QPointF(cx - r - 10.0, cy), QPointF(cx - r - 19.0, cy))
             painter.drawLine(QPointF(cx + r + 10.0, cy), QPointF(cx + r + 19.0, cy))
 
-        # 4. 绘制焊点外边缘主圆圈 (标准工业单一圆圈轮廓，不画任何奇异同心光环)
-        painter.setPen(QPen(pen_color, pen_width))
+        # 4. 绘制焊点外边缘主圆圈 (软件误检用极淡虚线方便右键恢复，其余用实线)
+        if is_ignored:
+            painter.setPen(QPen(pen_color, pen_width, Qt.PenStyle.DashLine))
+        else:
+            painter.setPen(QPen(pen_color, pen_width))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(
             QPointF(self.record.cx, self.record.cy),
@@ -176,8 +186,8 @@ class SolderBallGraphicsItem(QGraphicsItem):
             self.record.radius,
         )
 
-        # 5. 绘制内部空洞圆 (超标为亮橙色，复核合格为柔和青绿，未超标为细电光青)
-        if self.record.void_circles:
+        # 5. 绘制内部空洞圆 (软件误检时不绘制内部空洞；超标为亮橙色，复核合格为柔和青绿，未超标为细电光青)
+        if self.record.void_circles and not is_ignored:
             for vc in self.record.void_circles:
                 vcx, vcy = vc.get("center", (0.0, 0.0))
                 vr = float(vc.get("radius", 1.0))
@@ -225,12 +235,10 @@ class SolderBallGraphicsItem(QGraphicsItem):
             )
 
     def contextMenuEvent(self, event):
-        """右键点击焊球弹出快捷复核上下文菜单 (仅对真实缺陷或已复核项有效，正常焊点不弹菜单)"""
-        is_reviewed = (self.record.is_manually_reviewed and self.record.manual_status == "PASS") or (self.record.is_bridge_cleared and not self.record.final_is_ng)
-        # 正常合格焊点不弹复核菜单，杜绝误导
-        if not self.record.final_is_ng and not is_reviewed:
-            event.ignore()
-            return
+        """右键点击焊球弹出快捷复核上下文菜单 (支持区分真误检与软件误检)"""
+        is_ignored = getattr(self.record, "is_ignored", False)
+        is_reviewed_pass = (self.record.is_manually_reviewed and self.record.manual_status == "PASS") or (self.record.is_bridge_cleared and not self.record.final_is_ng)
+        is_reviewed = is_ignored or is_reviewed_pass
 
         menu = QMenu()
         menu.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -254,14 +262,30 @@ class SolderBallGraphicsItem(QGraphicsItem):
             }
         """)
 
+        act_restore = None
+        act_pass = None
+        act_ignore = None
+
         if is_reviewed:
-            act_toggle = menu.addAction(f"↺ 撤销复核 (恢复焊球 #{self.record.index} 初始判定)")
+            act_restore = menu.addAction(f"↺ 撤销复核 (恢复焊球 #{self.record.index} 初始判定)")
         else:
-            act_toggle = menu.addAction(f"排除误检 (将焊球 #{self.record.index} 标记为合格)")
+            act_pass = menu.addAction(f"排除误检 (判定为合格 - 报告显示)")
+            act_ignore = menu.addAction(f"软件误检 (非焊点/干扰 - 报告隐藏)")
 
         chosen = menu.exec(event.screenPos())
-        if chosen == act_toggle and self.on_review_toggled:
-            self.on_review_toggled(self.record.index)
+        if chosen is not None:
+            if chosen == act_restore:
+                if self.on_review_mode:
+                    self.on_review_mode(self.record.index, "RESTORE")
+                elif self.on_review_toggled:
+                    self.on_review_toggled(self.record.index)
+            elif chosen == act_pass:
+                if self.on_review_mode:
+                    self.on_review_mode(self.record.index, "PASS")
+                elif self.on_review_toggled:
+                    self.on_review_toggled(self.record.index)
+            elif chosen == act_ignore and self.on_review_mode:
+                self.on_review_mode(self.record.index, "IGNORED")
         event.accept()
 
     def mousePressEvent(self, event):

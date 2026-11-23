@@ -16,7 +16,7 @@ class InspectionConfig:
     conf_threshold: float = 0.20
     ng_void_threshold: float = 0.25
     undersize_threshold: float = 0.20
-    area_reference_mode: str = "mean"
+    area_reference_mode: str = "trimmed_mean"
     inspection_mode: str = "comprehensive"  # "comprehensive" | "void" | "bridge" | "insufficient"
     hardware_device: str = "auto"           # "auto" | "0" (GPU) | "cpu"
     overlay_alpha: float = 1.0              # 标注透明度 0.1 ~ 1.0 (默认 100%)

@@ -246,6 +246,8 @@ def render_defect_only_preview(
     reviewed_bridge_ball_indices = set()
 
     for b in bridge_defects:
+        if b.get("is_ignored", False):
+            continue
         if b.get("is_reviewed_pass", False):
             reviewed_bridge_defects.append(b)
             has_defects = True
@@ -263,6 +265,8 @@ def render_defect_only_preview(
     defect_records_to_label = []
 
     for rec in records:
+        if getattr(rec, "is_ignored", False):
+            continue
         is_ball_rev_pass = (rec.is_manually_reviewed and rec.manual_status == "PASS")
         is_bridge_cleared = (getattr(rec, "is_bridge_cleared", False) and not rec.final_is_ng)
         is_cleared = is_ball_rev_pass or is_bridge_cleared

@@ -116,6 +116,8 @@ def _append_solder_records_table(
 
     cur_row = start_row
     for rec in records:
+        if getattr(rec, "is_ignored", False):
+            continue
         cur_row += 1
         is_rev = (rec.is_manually_reviewed and rec.manual_status == "PASS")
         rev_status = "已排除误检" if is_rev else "--"

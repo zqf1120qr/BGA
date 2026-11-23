@@ -29,12 +29,14 @@ class BridgeDefectGraphicsItem(QGraphicsItem):
         bridge_data: dict,
         bridge_index: int = 0,
         on_review_toggled_callback: Optional[Callable[[int], None]] = None,
+        on_review_mode_callback: Optional[Callable[[int, str], None]] = None,
         parent=None,
     ):
         super().__init__(parent)
         self.bridge_data = bridge_data
         self.bridge_index = bridge_index
         self.on_review_toggled = on_review_toggled_callback
+        self.on_review_mode = on_review_mode_callback
         self.roi_box = bridge_data.get("roi_box", (0, 0, 10, 10))
         self.is_user_hidden = False
         self.view_mode = "all_outline"
@@ -72,17 +74,21 @@ class BridgeDefectGraphicsItem(QGraphicsItem):
         if self.is_user_hidden or self.view_mode == "raw_image":
             return
 
+        is_ignored = self.bridge_data.get("is_ignored", False)
         is_reviewed_pass = self.bridge_data.get("is_reviewed_pass", False)
-        # 仅高亮缺陷模式下：若已复核排除，且非悬停状态，则不绘制
-        if self.view_mode == "defect_only" and is_reviewed_pass and not self.is_hovered:
+        # 仅高亮缺陷模式下：若已复核排除或忽略，且非悬停状态，则不绘制
+        if self.view_mode == "defect_only" and (is_reviewed_pass or is_ignored) and not self.is_hovered:
             return
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         bx, by, bw, bh = self.roi_box
 
-        # 2. 描绘虚线轮廓：若已复核排除使用电光青，否则使用警戒鲜红
+        # 2. 描绘虚线轮廓：忽略用淡灰、真误检排除用电光青、未复核用警戒鲜红
         alpha_int = int(self.alpha_factor * 255)
-        if is_reviewed_pass:
+        if is_ignored:
+            pen_color = QColor(148, 163, 184, 95 if not self.is_hovered else 180)
+            pen_width = 1.1 if not self.is_hovered else 1.8
+        elif is_reviewed_pass:
             base_col = DefectColors.REVIEW_PASS_COLOR
             pen_color = QColor(base_col.red(), base_col.green(), base_col.blue(), min(255, alpha_int + 30))
             pen_width = 1.6 if not self.is_hovered else 2.2
@@ -95,12 +101,12 @@ class BridgeDefectGraphicsItem(QGraphicsItem):
         painter.setBrush(Qt.BrushStyle.NoBrush)  # 严格 0 填充
         painter.drawRect(QRectF(bx, by, bw, bh))
 
-        # 若已复核排除，在上方小字绘制 [已排除]
-        if is_reviewed_pass:
+        # 若已复核排除或忽略，在上方小字绘制状态
+        if is_ignored or is_reviewed_pass:
             f = QFont("Microsoft YaHei", 9)
             painter.setFont(f)
             painter.setPen(QPen(pen_color, 1))
-            painter.drawText(QPointF(bx, max(12.0, by - 4.0)), "[已排除]")
+            painter.drawText(QPointF(bx, max(12.0, by - 4.0)), "[已忽略]" if is_ignored else "[已排除]")
 
         # 3. 若检测出短路微小锡球，同样仅描精细圆轮廓，不加实心填充
         small_ball = self.bridge_data.get("small_ball")
@@ -134,15 +140,30 @@ class BridgeDefectGraphicsItem(QGraphicsItem):
             }
         """)
 
-        is_reviewed = self.bridge_data.get("is_reviewed_pass", False)
+        is_reviewed = self.bridge_data.get("is_reviewed_pass", False) or self.bridge_data.get("is_ignored", False)
+        act_restore = None
+        act_pass = None
+        act_ignore = None
         if is_reviewed:
-            act_toggle = menu.addAction("↺ 撤销复核 (恢复桥连短路判定)")
+            act_restore = menu.addAction("↺ 撤销复核 (恢复桥连短路判定)")
         else:
-            act_toggle = menu.addAction("排除误检 (标记为非短路合格)")
+            act_pass = menu.addAction("排除误检 (非短路桥连 - 报告显示)")
+            act_ignore = menu.addAction("软件误检 (干扰误框 - 报告隐藏)")
 
         chosen = menu.exec(event.screenPos())
-        if chosen == act_toggle and self.on_review_toggled:
-            self.on_review_toggled(self.bridge_index)
+        if chosen is not None:
+            if chosen == act_restore:
+                if self.on_review_mode:
+                    self.on_review_mode(self.bridge_index, "RESTORE")
+                elif self.on_review_toggled:
+                    self.on_review_toggled(self.bridge_index)
+            elif chosen == act_pass:
+                if self.on_review_mode:
+                    self.on_review_mode(self.bridge_index, "PASS")
+                elif self.on_review_toggled:
+                    self.on_review_toggled(self.bridge_index)
+            elif chosen == act_ignore and self.on_review_mode:
+                self.on_review_mode(self.bridge_index, "IGNORED")
         event.accept()
 
     def mousePressEvent(self, event):

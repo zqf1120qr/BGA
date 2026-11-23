@@ -113,10 +113,28 @@ def _normalize_solder_inputs(solder_inputs: List[Dict[str, Any]]) -> List[Dict[s
     return normalized
 
 
+def compute_reference_area(areas: np.ndarray, reference_mode: str = "trimmed_mean") -> float:
+    """计算稳健的整板标准焊球基准参考面积"""
+    if len(areas) == 0:
+        return 0.0
+    mode = (reference_mode or "trimmed_mean").lower()
+    if mode == "median":
+        return float(np.median(areas))
+    if mode == "mean":
+        return float(np.mean(areas))
+    # 默认 trimmed_mean: 取四分位核心区间 [Q25, Q75] 的均值，兼顾抗极值拉偏与多点平滑性
+    if len(areas) >= 4:
+        q25, q75 = np.percentile(areas, [25, 75])
+        core = areas[(areas >= q25) & (areas <= q75)]
+        if len(core) > 0:
+            return float(np.mean(core))
+    return float(np.median(areas))
+
+
 def detect_insufficient_solders(
     solder_points: List[Dict[str, Any]],
     undersize_threshold: float = 0.20,
-    reference_mode: str = "mean",
+    reference_mode: str = "trimmed_mean",
     min_solder_count: int = 4,
 ) -> Tuple[List[InsufficientSolderDefect], SolderAreaStats]:
     """
@@ -124,10 +142,11 @@ def detect_insufficient_solders(
     
     参数:
         solder_points: 焊球列表 (支持 detector 字典列表或 PredictionResult 列表)
-        undersize_threshold: 判定门槛比例 (默认 0.20，即面积比基准均值小 20% 以上判定为虚焊)
+        undersize_threshold: 判定门槛比例 (默认 0.20，即面积比基准小 20% 以上判定为虚焊)
         reference_mode: 基准计算方式，可选:
-            - "mean": 算术均值 (严格契合“面积比平均值小”的标准工业定义)
+            - "trimmed_mean": 四分位核心均值 (默认，剔除少锡极小值与桥连/暗晕极大值后的正常焊球均值)
             - "median": 稳健中位数 (抗极端异形球干扰)
+            - "mean": 全量算术均值
         min_solder_count: 参与统计分析的最小焊球数量门槛 (少于此值不执行统计判定)
         
     返回:
@@ -165,10 +184,7 @@ def detect_insufficient_solders(
     std_a = float(np.std(areas))
 
     # 根据设定选取基准参考面积
-    if reference_mode.lower() == "median":
-        ref_area = med_a
-    else:
-        ref_area = mean_a
+    ref_area = compute_reference_area(areas, reference_mode)
 
     stats: SolderAreaStats = {
         "total_solders": len(norm_balls),

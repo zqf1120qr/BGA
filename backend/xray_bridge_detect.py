@@ -261,6 +261,22 @@ def detect_bga_bridges(
         roi_gray = gray[y1_box:y2_box, x1_box:x2_box]
         h_roi, w_roi = roi_gray.shape[:2]
 
+        # 采样两端真实焊球中心灰度作为金属暗度基准，以及局部背景亮区基准
+        def _sample_ball_gray(bx_f, by_f, br_f):
+            sr = max(2, int(round(br_f * 0.45)))
+            sx1, sy1 = max(0, int(round(bx_f - sr))), max(0, int(round(by_f - sr)))
+            sx2, sy2 = min(w_img, int(round(bx_f + sr))), min(h_img, int(round(by_f + sr)))
+            if sx2 > sx1 and sy2 > sy1:
+                return float(np.median(gray[sy1:sy2, sx1:sx2]))
+            return 80.0
+
+        balls_dark_med = 0.5 * (
+            _sample_ball_gray(ball_A["x"], ball_A["y"], ball_A["r"])
+            + _sample_ball_gray(ball_B["x"], ball_B["y"], ball_B["r"])
+        )
+        bg_bright = float(np.percentile(roi_gray, 85)) if roi_gray.size > 0 else 230.0
+        max_bridge_gray = min(130.0, balls_dark_med + 0.34 * max(10.0, bg_bright - balls_dark_med))
+
         loc_ax, loc_ay = int(round(ball_A["x"] - x1_box)), int(round(ball_A["y"] - y1_box))
         loc_bx, loc_by = int(round(ball_B["x"] - x1_box)), int(round(ball_B["y"] - y1_box))
 
@@ -337,7 +353,7 @@ def detect_bga_bridges(
 
             # B.2 长宽比约束: 小锡球是圆润凸形，排除扁平切线与极长平行走线
             aspect_ratio = bw / float(bh) if bh > 0 else 0
-            if aspect_ratio < 0.35 or aspect_ratio > 2.8:
+            if aspect_ratio < 0.50 or aspect_ratio > 2.0:
                 continue
 
             # B.3 旋转矩形度与直线度过滤: 拦截标准长方形贴片电阻/电容
@@ -348,7 +364,7 @@ def detect_bga_bridges(
                 rot_aspect = max(rw, rh) / max(1.0, min(rw, rh))
                 if rect_ratio > 0.80 and rot_aspect > 1.4:
                     continue
-                if rot_aspect > 2.4:
+                if rot_aspect > 1.85:
                     continue
 
             # 🚀 过滤 C：实心圆球厚度与几何形态约束
@@ -361,29 +377,29 @@ def detect_bga_bridges(
             if dist_peak < 2.5:
                 continue
 
-            # 需求 3：桥连小锡球尺寸必须小于主焊点
-            if cr > min(ball_A["r"], ball_B["r"]) * 0.98:
+            # 需求 3：桥连小锡球尺寸不得远大于主焊点（留出擦除边缘后的拟合容差）
+            if cr > min(ball_A["r"], ball_B["r"]) * 1.18:
                 continue
 
-            # 圆度测谎 (大焊球大间距放宽至 0.36，小焊球紧凑排布要求 0.58)
+            # 圆度校验：真实桥连被两端焊球削平后呈鼓形/类圆形，大焊球放宽至 0.38，小焊球 0.52（宁多勿漏）
             perimeter = cv2.arcLength(cnt, True)
             circularity = 4 * math.pi * area / (perimeter * perimeter) if perimeter > 0 else 0
-            min_circ = 0.36 if is_large_pitch else 0.58
+            min_circ = 0.38 if is_large_pitch else 0.52
             if circularity < min_circ:
                 continue
 
-            # 实体凸包饱满度测谎 (排除过度凹陷的空壳或噪点)
+            # 实体凸包饱满度校验 (排除过度凹陷的空壳或噪点)
             hull = cv2.convexHull(cnt)
             hull_area = cv2.contourArea(hull)
             solidity = area / float(hull_area) if hull_area > 0 else 0
-            if solidity < 0.65:
+            if solidity < 0.68:
                 continue
 
-            # 🚀 过滤 D：需求 4——规避板子上的过孔 (过孔中心高光透亮，金属小球深暗)
+            # 🚀 过滤 D：需求 4——规避板子上的过孔及浅灰干扰影 (桥连必须接近焊球金属暗度)
             core_mask = np.zeros_like(roi_gray)
-            cv2.circle(core_mask, (int(round(cx_c)), int(round(cy_c))), max(2, int(round(cr * 0.35))), 255, -1)
+            cv2.circle(core_mask, (int(round(cx_c)), int(round(cy_c))), max(2, int(round(cr * 0.45))), 255, -1)
             core_gray = cv2.mean(roi_gray, mask=core_mask)[0]
-            if core_gray > 130:
+            if core_gray > max_bridge_gray:
                 continue
 
             # 过孔空间距离测谎: 小球中心不得与任何已知过孔中心空间重合
@@ -392,8 +408,8 @@ def detect_bga_bridges(
             if any(math.hypot(global_cx - v["x"], global_cy - v["y"]) < 8.0 for v in vias):
                 continue
 
-            # 🚀 过滤 E：需求 5——双端边缘连接判定 (最核心要求: 只连单侧不算，必须两端同时连通)
-            touch_k = max(3, int(max_r * 0.25))
+            # 🚀 过滤 E：需求 5——双端边缘连接判定 (收紧膨胀尺寸，确保物理上真正连到两球边缘)
+            touch_k = max(3, int(max_r * 0.12))
             if touch_k % 2 == 0:
                 touch_k += 1
             touched = cv2.dilate(cnt_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (touch_k, touch_k)))
@@ -404,18 +420,17 @@ def detect_bga_bridges(
             # 必须同时连接两焊点的边缘！
             if touch_A and touch_B:
                 is_bridged = True
-                
+
                 # 🌟 核心优化 1：精准小球中心定位在距离变换峰值点 (实体颈部最厚实正中央)
                 c_x = int(round(max_loc[0] + x1_box))
                 c_y = int(round(max_loc[1] + y1_box))
                 bridge_center = (c_x, c_y)
 
-                # 🌟 核心优化 2：小球半径严控——绝不超出焊点边缘！
-                # 半径紧密贴合桥连颈部实际厚度 (dist_peak)，并受两焊球边缘物理净间隙 (edge_gap) 的严格物理几何约束
+                # 🌟 核心优化 2：小球半径精准贴合两焊点边缘净间隙
                 edge_gap = max(2.0, dist_ab - ball_A["r"] - ball_B["r"])
-                max_r_by_gap = max(3.0, (edge_gap / 2.0) * 0.88)
-                max_r_by_ball = min(ball_A["r"], ball_B["r"]) * 0.55
-                r_fit = min(dist_peak, max_r_by_gap, max_r_by_ball)
+                max_r_by_gap = max(3.0, edge_gap / 2.0 + 0.5)
+                max_r_by_ball = min(ball_A["r"], ball_B["r"]) * 0.58
+                r_fit = min(max(dist_peak, max_r_by_gap * 0.85), max_r_by_gap, max_r_by_ball)
                 bridge_radius = max(3, int(round(r_fit)))
                 break
 
