@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import datetime
 import os
+import shutil
 import sys
 import tempfile
 import cv2
 import numpy as np
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeyEvent, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -51,6 +52,7 @@ from desktop_app.app_config import app_config_mgr
 from desktop_app.core.hardware_sniff import hardware_sniffer
 from desktop_app.core.image_converter import crop_image_rect, load_image_unicode
 from desktop_app.core.inspection_manager import InspectionSession
+from desktop_app.core.project_archive import ARCHIVE_EXT, load_project_archive, new_slot_id, save_project_archive
 from desktop_app.core.worker_thread import InspectionWorker
 from desktop_app.ui.panels.control_panel import ControlActionPanel
 from desktop_app.ui.panels.defect_table import DefectTablePanel
@@ -479,11 +481,23 @@ class MainWindow(QMainWindow):
         self.is_image_cropped: bool = False
         self.crop_temp_map: dict[str, str] = {}
         self.batch_files: list[str] = []
+        self.batch_slots: list[str] = []
         self.batch_results: dict[str, dict] = {}
         self.batch_review_overrides: dict[str, dict] = {}
         self.current_batch_index: int = -1
         self.is_auto_follow_inspection: bool = True
         self.current_inspecting_index: int = -1
+
+        # 工程持久化、局部复测与报告版本状态
+        self.current_project_path: str = ""
+        self.project_work_dir: str = ""
+        self.project_created_at: str = ""
+        self.report_version: int = 0
+        self.dirty_since_last_report: bool = False
+        self.has_unsaved_project_changes: bool = False
+        self.pending_retest_slots: set[str] = set()
+        self.retest_notes: list[str] = []
+        self.report_history: list[dict] = []
 
         self._setup_ui()
         self._load_stylesheet()
@@ -624,6 +638,22 @@ class MainWindow(QMainWindow):
         return super().nativeEvent(eventType, message)
 
     def closeEvent(self, event):
+        if getattr(self, "has_unsaved_project_changes", False) and (self.batch_results or self.batch_review_overrides):
+            reply = QMessageBox.question(
+                self,
+                "保存质检工程",
+                "当前批次有尚未保存的检测结果或人工复核记录。\n是否打包保存为 .bga 工程文件以便下次继续或迁移查看？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                event.ignore()
+                return
+            if reply == QMessageBox.StandardButton.Yes:
+                if not self.save_project():
+                    event.ignore()
+                    return
+
         # 🌟 方案 C: 记忆保存窗口状态与尺寸
         try:
             is_max = self.isMaximized()
@@ -636,6 +666,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"[WARN] 记忆保存窗口状态失败: {e}")
 
+        self._cleanup_project_work_dir()
         if hasattr(self, "resizer") and self.resizer:
             self.resizer.cleanup()
         super().closeEvent(event)
@@ -946,6 +977,15 @@ class MainWindow(QMainWindow):
         self.lbl_status_msg.setStyleSheet("color: #94a3b8; font-size: 11px;")
         layout.addWidget(self.lbl_status_msg, stretch=1)
 
+        # 工程与报告版本常驻胶囊指示器
+        self.lbl_project_badge = QLabel("未加载工程 | 报告: 未导出")
+        self.lbl_project_badge.setStyleSheet(
+            "color: #94a3b8; font-size: 11px; font-weight: 600; padding: 2px 8px; "
+            "background-color: #161e31; border-radius: 4px; border: 1px solid #1e293b;"
+        )
+        self.lbl_project_badge.setToolTip("当前质检工程保存状态与报告版本 (Ctrl+S 保存 / Ctrl+Shift+S 另存为)")
+        layout.addWidget(self.lbl_project_badge)
+
         # 硬件状态常驻胶囊指示器
         self.lbl_hw_badge = QLabel("硬件自适应中...")
         self.lbl_hw_badge.setStyleSheet("color: #10b981; font-size: 11px; font-weight: bold; padding: 2px 8px; background-color: #161e31; border-radius: 4px; border: 1px solid #1e293b;")
@@ -1015,12 +1055,23 @@ class MainWindow(QMainWindow):
         self.canvas.sig_crop_confirmed.connect(self._handle_crop_confirmed)
         self.canvas.sig_crop_cancelled.connect(lambda: self.panel_control.show_crop_actions(False))
 
-        # 批量图像胶卷选择联动
+        # 批量图像胶卷选择与右键局部复测联动
         self.thumbnail_bar.sig_image_selected.connect(self._handle_user_selected_image)
+        self.thumbnail_bar.sig_retest_requested.connect(self._handle_retest_single)
+        self.thumbnail_bar.sig_replace_image_requested.connect(self._handle_replace_image)
+        self.thumbnail_bar.sig_remove_image_requested.connect(self._handle_remove_image)
+        self.thumbnail_bar.sig_retest_all_ng.connect(self._handle_retest_all_ng)
+        self.thumbnail_bar.sig_batch_replace_requested.connect(self._handle_batch_replace_images)
 
         # 控制面板交互
         self.panel_control.sig_open_image.connect(self.load_image)
         self.panel_control.sig_open_folder.connect(self.load_folder)
+        self.panel_control.sig_append_images.connect(self.append_images)
+        self.panel_control.sig_save_project.connect(lambda: self.save_project(save_as=False))
+        self.panel_control.sig_save_project_as.connect(lambda: self.save_project(save_as=True))
+        self.panel_control.sig_open_project.connect(self.open_project)
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=lambda: self.save_project(save_as=False))
+        QShortcut(QKeySequence("Ctrl+Shift+S"), self, activated=lambda: self.save_project(save_as=True))
         self.panel_control.sig_enter_crop.connect(self._handle_enter_crop)
         self.panel_control.sig_confirm_crop.connect(self.canvas.confirm_crop)
         self.panel_control.sig_cancel_crop.connect(self.canvas.cancel_crop)
@@ -1071,6 +1122,68 @@ class MainWindow(QMainWindow):
     # ==============================================================
     # ================= 🌟 [业务功能实现] ===========================
     # ==============================================================
+    def _current_slot_id(self) -> str:
+        if 0 <= self.current_batch_index < len(self.batch_slots):
+            return self.batch_slots[self.current_batch_index]
+        return ""
+
+    def _index_of_slot(self, slot_id: str) -> int:
+        if slot_id and slot_id in self.batch_slots:
+            return self.batch_slots.index(slot_id)
+        return -1
+
+    def _refresh_project_status_badge(self):
+        """刷新底部状态栏的工程保存状态与报告版本胶囊"""
+        if not hasattr(self, "lbl_project_badge"):
+            return
+        if not self.batch_files:
+            self.lbl_project_badge.setText("未加载工程 | 报告: 未导出")
+            self.lbl_project_badge.setStyleSheet(
+                "color: #94a3b8; font-size: 11px; font-weight: 600; padding: 2px 8px; "
+                "background-color: #161e31; border-radius: 4px; border: 1px solid #1e293b;"
+            )
+            return
+
+        proj_name = os.path.basename(self.current_project_path) if self.current_project_path else "临时批次"
+        dirty_mark = "*" if self.has_unsaved_project_changes else ""
+        if self.report_version > 0:
+            ver_txt = f"v{self.report_version}.0"
+            if self.dirty_since_last_report:
+                ver_txt += f" (已复测·待出 v{self.report_version + 1}.0)"
+                color = "#fbbf24"
+            else:
+                color = "#34d399"
+        else:
+            ver_txt = "未导出"
+            color = "#38bdf8" if self.batch_results else "#94a3b8"
+
+        self.lbl_project_badge.setText(f"工程: {proj_name}{dirty_mark} | 报告: {ver_txt}")
+        self.lbl_project_badge.setStyleSheet(
+            f"color: {color}; font-size: 11px; font-weight: 600; padding: 2px 8px; "
+            "background-color: #161e31; border-radius: 4px; border: 1px solid #1e293b;"
+        )
+
+    def _reset_project_state(self):
+        """切换全新单图/目录时重置工程持久化与报告版本状态"""
+        self._cleanup_project_work_dir()
+        self.current_project_path = ""
+        self.project_created_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.report_version = 0
+        self.dirty_since_last_report = False
+        self.has_unsaved_project_changes = False
+        self.pending_retest_slots.clear()
+        self.retest_notes.clear()
+        self.report_history.clear()
+        self._refresh_project_status_badge()
+
+    def _cleanup_project_work_dir(self):
+        if getattr(self, "project_work_dir", "") and os.path.isdir(self.project_work_dir):
+            try:
+                shutil.rmtree(self.project_work_dir, ignore_errors=True)
+            except Exception:
+                pass
+        self.project_work_dir = ""
+
     def load_image(self, file_path: str):
         """加载单张 X-Ray 图像"""
         if not os.path.exists(file_path):
@@ -1082,7 +1195,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "读取失败", f"无法解析图像文件: {file_path}")
             return
 
+        self._reset_project_state()
         self.batch_files = [file_path]
+        self.batch_slots = [new_slot_id()]
         self.batch_results.clear()
         self.batch_review_overrides.clear()
         self.crop_temp_map.clear()
@@ -1119,8 +1234,10 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "所选目录中未找到支持的图像文件")
             return
 
+        self._reset_project_state()
         self.current_folder_name = os.path.basename(os.path.abspath(folder_path))
         self.batch_files = all_files
+        self.batch_slots = [new_slot_id() for _ in all_files]
         self.batch_results.clear()
         self.batch_review_overrides.clear()
 
@@ -1130,6 +1247,381 @@ class MainWindow(QMainWindow):
         self.thumbnail_bar.load_images(self.batch_files)
         self.navigate_to_image(0)
         self.lbl_status_msg.setText(f"已就绪批量检测队列: 共 {len(all_files)} 张图像 (支持点击胶卷或键盘 ← / → 快速切图)")
+
+    def append_images(self, file_paths: list[str]):
+        """向当前批次队列追加新图像（保留已有检测结果与人工复核状态）"""
+        if not file_paths:
+            return
+        valid_new = []
+        for fp in file_paths:
+            if not os.path.isfile(fp):
+                continue
+            if any(_same_file_path(fp, existing) for existing in self.batch_files):
+                continue
+            valid_new.append(fp)
+
+        if not valid_new:
+            QMessageBox.information(self, "提示", "所选图像已存在于当前批次中或文件无效")
+            return
+
+        was_single_mode = len(self.batch_files) <= 1
+        for fp in valid_new:
+            sid = new_slot_id()
+            self.batch_files.append(fp)
+            self.batch_slots.append(sid)
+            self.pending_retest_slots.add(sid)
+            if self.report_version > 0:
+                self.retest_notes.append(f"新增板卡: {os.path.basename(fp)}")
+
+        self.has_unsaved_project_changes = True
+        self._refresh_project_status_badge()
+        self.thumbnail_bar.show()
+        if was_single_mode and len(self.thumbnail_bar.cards) == 0:
+            self.thumbnail_bar.load_images(self.batch_files)
+            # 同步已有单图状态
+            if self.batch_slots and self.batch_slots[0] in self.batch_results:
+                self.thumbnail_bar.set_item_status(0, self.session.board_status)
+            if 0 <= self.current_batch_index < len(self.batch_files):
+                self.thumbnail_bar.set_current_index(self.current_batch_index, scroll_to=False)
+        else:
+            self.thumbnail_bar.append_images(valid_new)
+
+        self.lbl_status_msg.setText(
+            f"已追加 {len(valid_new)} 张图像至批次队列（共 {len(self.batch_files)} 张），点击【开始执行质检任务】可仅检测新增图像"
+        )
+        self._refresh_project_status_badge()
+
+    def _build_config_snapshot(self) -> dict:
+        return {
+            "ng_void_threshold": float(self.config.ng_void_threshold),
+            "undersize_threshold": float(self.config.undersize_threshold),
+            "inspection_mode": str(self.config.inspection_mode),
+            "conf_threshold": float(self.config.conf_threshold),
+            "view_mode": str(self.config.view_mode),
+            "overlay_alpha": float(self.config.overlay_alpha),
+            "product_name": self.panel_control.get_product_name() if hasattr(self, "panel_control") else "",
+        }
+
+    def save_project(self, save_as: bool = False) -> bool:
+        """保存当前批次全部原图、检测结果、人工复核与报告版本为自包含 .bga 工程文件"""
+        if not self.batch_files:
+            QMessageBox.information(self, "提示", "当前没有可保存的图像或质检数据")
+            return False
+
+        save_path = "" if save_as else self.current_project_path
+        if not save_path:
+            default_base = (
+                (self.panel_control.get_product_name() if hasattr(self, "panel_control") else "")
+                or getattr(self, "current_folder_name", "")
+                or (os.path.splitext(os.path.basename(self.current_img_path))[0] if self.current_img_path else "BGA质检工程")
+            )
+            now_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            default_name = f"{default_base}_{now_tag}{ARCHIVE_EXT}"
+            save_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "保存 BGA 质检工程包 (可跨电脑迁移/下次继续审核)",
+                default_name,
+                f"BGA 质检工程 (*{ARCHIVE_EXT})"
+            )
+            if not save_path:
+                return False
+
+        # 确保当前视口的最新复核状态已写入缓存
+        if self.session and self.session.solder_records and self.current_img_path:
+            self._sync_review_ui_and_cache()
+
+        project_state = {
+            "project_name": (self.panel_control.get_product_name() if hasattr(self, "panel_control") else "") or getattr(self, "current_folder_name", ""),
+            "created_at": self.project_created_at or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "report_version": self.report_version,
+            "dirty_since_last_report": self.dirty_since_last_report,
+            "pending_retest_slots": list(self.pending_retest_slots),
+            "retest_notes": list(self.retest_notes),
+            "report_history": list(self.report_history),
+        }
+
+        try:
+            saved_path = save_project_archive(
+                archive_path=save_path,
+                batch_files=self.batch_files,
+                batch_slots=self.batch_slots,
+                batch_results=self.batch_results,
+                batch_review_overrides=self.batch_review_overrides,
+                project_state=project_state,
+                config_snapshot=self._build_config_snapshot(),
+                active_cropped_mat=self.active_cv_mat if self.is_image_cropped else None,
+                active_cropped_slot_id=self._current_slot_id() if self.is_image_cropped else "",
+                active_cropped_path=self.current_img_path if self.is_image_cropped else "",
+            )
+            self.current_project_path = saved_path
+            self.has_unsaved_project_changes = False
+            self._refresh_project_status_badge()
+            ver_info = f" | 当前报告版本: v{self.report_version}.0" if self.report_version > 0 else ""
+            self.lbl_status_msg.setText(f"工程已保存: {os.path.basename(saved_path)}{ver_info}")
+            return True
+        except Exception as e:
+            QMessageBox.critical(self, "保存失败", f"保存质检工程包失败: {e}")
+            return False
+
+    def open_project(self, archive_path: str):
+        """打开 .bga 工程包，完整恢复原图、检测结果、人工复核与报告版本"""
+        try:
+            loaded = load_project_archive(archive_path)
+        except Exception as e:
+            QMessageBox.critical(self, "打开工程失败", f"无法解析 BGA 工程文件:\n{e}")
+            return
+
+        if not loaded["batch_files"]:
+            QMessageBox.warning(self, "打开工程失败", "工程文件中未包含有效图像")
+            return
+
+        self._cleanup_project_work_dir()
+        self.project_work_dir = loaded["work_dir"]
+        self.current_project_path = archive_path
+        self.crop_temp_map.clear()
+        self.is_image_cropped = False
+
+        pstate = loaded["project_state"]
+        self.project_created_at = pstate.get("created_at", "")
+        self.report_version = int(pstate.get("report_version", 0))
+        self.dirty_since_last_report = bool(pstate.get("dirty_since_last_report", False))
+        self.pending_retest_slots = set(pstate.get("pending_retest_slots") or [])
+        self.retest_notes = list(pstate.get("retest_notes") or [])
+        self.report_history = list(pstate.get("report_history") or [])
+        self.has_unsaved_project_changes = False
+
+        snap = loaded.get("config_snapshot") or {}
+        if "ng_void_threshold" in snap:
+            self.config.ng_void_threshold = float(snap["ng_void_threshold"])
+        if "undersize_threshold" in snap:
+            self.config.undersize_threshold = float(snap["undersize_threshold"])
+        if "inspection_mode" in snap:
+            self.config.inspection_mode = str(snap["inspection_mode"])
+        if "conf_threshold" in snap:
+            self.config.conf_threshold = float(snap["conf_threshold"])
+        if "product_name" in snap and hasattr(self, "panel_control"):
+            self.panel_control.edit_product_name.setText(str(snap["product_name"]))
+        if hasattr(self, "panel_param") and hasattr(self.panel_param, "sync_from_config"):
+            self.panel_param.sync_from_config()
+
+        self.current_folder_name = pstate.get("project_name") or os.path.splitext(os.path.basename(archive_path))[0]
+        self.batch_files = loaded["batch_files"]
+        self.batch_slots = loaded["batch_slots"]
+        self.batch_results = loaded["batch_results"]
+        self.batch_review_overrides = loaded["batch_review_overrides"]
+
+        if len(self.batch_files) > 1:
+            self.thumbnail_bar.show()
+            self.thumbnail_bar.load_images(self.batch_files)
+            # 恢复每张卡片的状态（PASS / NG / 复核 / 待复测 / 待检）
+            for idx, (fp, sid) in enumerate(zip(self.batch_files, self.batch_slots)):
+                if sid in self.pending_retest_slots:
+                    self.thumbnail_bar.set_item_status(idx, "RETEST")
+                    continue
+                res = self.batch_results.get(sid)
+                if res is not None:
+                    tmp = InspectionSession()
+                    tmp.load_from_pipeline_result(
+                        image_path=fp,
+                        raw_mat=None,
+                        result=res,
+                        ng_void_thresh=self.config.ng_void_threshold,
+                        undersize_thresh=self.config.undersize_threshold,
+                    )
+                    rev = self.batch_review_overrides.get(sid, {})
+                    if rev:
+                        self._apply_cached_reviews(tmp, rev)
+                        tmp.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
+                    self.thumbnail_bar.set_item_status(idx, tmp.board_status)
+        else:
+            self.thumbnail_bar.hide()
+
+        self.navigate_to_image(0)
+        self._refresh_project_status_badge()
+        ver_str = f"v{self.report_version}.0" if self.report_version > 0 else "未出报告"
+        self.lbl_status_msg.setText(
+            f"已打开工程: {os.path.basename(archive_path)} | 共 {len(self.batch_files)} 张 | 已检 {len(self.batch_results)} 张 | 报告版本: {ver_str}"
+        )
+
+    def _handle_retest_single(self, index: int):
+        """右键菜单：仅对单张板卡执行局部复测"""
+        if not (0 <= index < len(self.batch_files)):
+            return
+        target_path = self.batch_files[index]
+        sid = self.batch_slots[index]
+        self.navigate_to_image(index)
+        self.pending_retest_slots.add(sid)
+        self.thumbnail_bar.set_item_status(index, "RETEST")
+        self._run_inspection_queue([target_path], slot_ids=[sid], start_index=index)
+
+    def _handle_replace_image(self, index: int):
+        """右键菜单：替换指定板卡图像并分配新槽位ID彻底隔离旧数据，可选立即重测"""
+        if not (0 <= index < len(self.batch_files)):
+            return
+        old_path = self.batch_files[index]
+        old_sid = self.batch_slots[index]
+        new_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"替换板卡 [{os.path.basename(old_path)}] 的图像",
+            os.path.dirname(old_path),
+            "图像文件 (*.jpg *.jpeg *.png *.bmp *.tif);;所有文件 (*.*)"
+        )
+        if not new_path or not os.path.isfile(new_path):
+            return
+
+        # 清理旧槽位的结果与人工复核记录，并分配全新槽位 ID，彻底杜绝同名/同路径文件串台
+        self.batch_results.pop(old_sid, None)
+        self.batch_review_overrides.pop(old_sid, None)
+        self.pending_retest_slots.discard(old_sid)
+
+        new_sid = new_slot_id()
+        self.batch_slots[index] = new_sid
+        self.batch_files[index] = new_path
+        self.pending_retest_slots.add(new_sid)
+        if self.report_version > 0:
+            self.retest_notes.append(f"替换重测: {os.path.basename(old_path)} -> {os.path.basename(new_path)}")
+        self.has_unsaved_project_changes = True
+        self._refresh_project_status_badge()
+
+        self.thumbnail_bar.replace_image(index, new_path)
+        self.navigate_to_image(index)
+
+        reply = QMessageBox.question(
+            self,
+            "立即复测",
+            f"已替换板卡图像为 {os.path.basename(new_path)}。\n是否立即对这张新图像执行检测？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._run_inspection_queue([new_path], slot_ids=[new_sid], start_index=index)
+        else:
+            self.lbl_status_msg.setText(f"已替换 {os.path.basename(new_path)}（待复测），点击【开始执行质检任务】可只测待检图像")
+
+    def _handle_remove_image(self, index: int):
+        """右键菜单：从当前批次移除指定板卡"""
+        if not (0 <= index < len(self.batch_files)):
+            return
+        if len(self.batch_files) <= 1:
+            QMessageBox.information(self, "提示", "批次中至少需要保留 1 张图像")
+            return
+        target_path = self.batch_files[index]
+        reply = QMessageBox.question(
+            self,
+            "确认移除",
+            f"确定要从当前批次移除 {os.path.basename(target_path)} 吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self.batch_files.pop(index)
+        sid = self.batch_slots.pop(index)
+        self.batch_results.pop(sid, None)
+        self.batch_review_overrides.pop(sid, None)
+        self.pending_retest_slots.discard(sid)
+
+        if self.report_version > 0:
+            self.dirty_since_last_report = True
+            self.retest_notes.append(f"移除板卡: {os.path.basename(target_path)}")
+        self.has_unsaved_project_changes = True
+        self._refresh_project_status_badge()
+
+        self.thumbnail_bar.remove_image(index)
+        next_idx = min(index, len(self.batch_files) - 1)
+        self.navigate_to_image(next_idx)
+        self._refresh_project_status_badge()
+
+    def _handle_retest_all_ng(self):
+        """一键复测当前批次中所有判定为 NG 的板卡"""
+        if not self.batch_files:
+            return
+        ng_pairs = []
+        for idx, (fp, sid) in enumerate(zip(self.batch_files, self.batch_slots)):
+            if idx < len(self.thumbnail_bar.cards) and self.thumbnail_bar.cards[idx].status == "NG":
+                ng_pairs.append((idx, fp, sid))
+
+        if not ng_pairs:
+            QMessageBox.information(self, "提示", "当前批次中没有判定为 NG 的板卡")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "复测 NG 板卡",
+            f"检测到当前共有 {len(ng_pairs)} 张 NG 板卡。\n是否仅对这 {len(ng_pairs)} 张板卡重新执行检测？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        for idx, _, sid in ng_pairs:
+            self.pending_retest_slots.add(sid)
+            self.thumbnail_bar.set_item_status(idx, "RETEST")
+        self._refresh_project_status_badge()
+        self._run_inspection_queue([p[1] for p in ng_pairs], slot_ids=[p[2] for p in ng_pairs], start_index=ng_pairs[0][0])
+
+    def _handle_batch_replace_images(self):
+        """选择返修图像文件夹，按文件名自动匹配替换当前批次对应板卡并设为待复测"""
+        if not self.batch_files:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择包含返修后图像的文件夹 (按文件名自动匹配替换)")
+        if not folder:
+            return
+
+        exts = (".jpg", ".jpeg", ".png", ".bmp", ".tif")
+        repaired_map: dict[str, str] = {}
+        for f in os.listdir(folder):
+            if f.lower().endswith(exts):
+                repaired_map[f.lower()] = os.path.join(folder, f)
+
+        if not repaired_map:
+            QMessageBox.information(self, "提示", "所选文件夹中未找到支持的图像文件")
+            return
+
+        matched_indices: list[tuple[int, str]] = []
+        for idx, fp in enumerate(self.batch_files):
+            bname = os.path.basename(fp).lower()
+            if bname in repaired_map:
+                matched_indices.append((idx, repaired_map[bname]))
+
+        if not matched_indices:
+            QMessageBox.information(self, "提示", "返修文件夹中没有与当前批次文件名匹配的图像")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "确认批量替换",
+            f"在所选文件夹中匹配到 {len(matched_indices)} 张同名板卡图像。\n"
+            "替换后将清除这几张板卡的旧结果并标记为【待复测】，其余板卡保留不变。\n\n是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        for idx, new_path in matched_indices:
+            old_sid = self.batch_slots[idx]
+            self.batch_results.pop(old_sid, None)
+            self.batch_review_overrides.pop(old_sid, None)
+            self.pending_retest_slots.discard(old_sid)
+
+            new_sid = new_slot_id()
+            self.batch_slots[idx] = new_sid
+            self.batch_files[idx] = new_path
+            self.pending_retest_slots.add(new_sid)
+            if self.report_version > 0:
+                self.retest_notes.append(f"批量替换返修: {os.path.basename(new_path)}")
+            self.thumbnail_bar.replace_image(idx, new_path)
+
+        self.has_unsaved_project_changes = True
+        self._refresh_project_status_badge()
+        self.navigate_to_image(matched_indices[0][0])
+        self._refresh_project_status_badge()
+        self.lbl_status_msg.setText(
+            f"已批量替换 {len(matched_indices)} 张返修图像（已标为待复测），点击【开始执行质检任务】即可局部检测"
+        )
 
     def navigate_to_image(self, index: int, during_inspection: bool = False):
         """平滑切换至指定序号的工件图像及检测结果"""
@@ -1155,12 +1647,9 @@ class MainWindow(QMainWindow):
         # 设置底图 (Canvas 会自动触发 fit_in_view，无滚动条舒展全屏)
         self.canvas.set_image_mat(self.active_cv_mat)
 
-        # 判断该图像是否已有检测结果
-        matched_result = None
-        for p, r in self.batch_results.items():
-            if _same_file_path(p, target_path):
-                matched_result = r
-                break
+        # 判断该图像槽位是否已有检测结果（严格按 slot_id 匹配，彻底隔离同名/同路径文件）
+        cur_sid = self.batch_slots[index] if index < len(self.batch_slots) else ""
+        matched_result = self.batch_results.get(cur_sid)
 
         if matched_result is not None:
             self.session.load_from_pipeline_result(
@@ -1172,8 +1661,8 @@ class MainWindow(QMainWindow):
             )
             self.session.elapsed_ms = matched_result.get("elapsed_ms", 0.0)
 
-            # 恢复当前工件历史人工复核记录 (按需抽查记录不丢失)
-            cached_rev = self.batch_review_overrides.get(target_path, {})
+            # 恢复当前工件历史人工复核记录 (严格按 slot_id 匹配)
+            cached_rev = self.batch_review_overrides.get(cur_sid, {})
             if cached_rev:
                 self._apply_cached_reviews(self.session, cached_rev)
                 self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
@@ -1281,36 +1770,76 @@ class MainWindow(QMainWindow):
             self.lbl_status_msg.setText("已恢复完整原始全图")
 
     def start_inspection(self):
-        """触发深度学习质检"""
+        """触发深度学习质检（支持全批检测与局部增量复测）"""
         if self.active_cv_mat is None:
             QMessageBox.warning(self, "提示", "请先打开待检测的 X射线 图像")
             return
 
         if len(self.batch_files) > 1:
-            queue = list(self.batch_files)
+            pending_pairs = [
+                (fp, sid) for fp, sid in zip(self.batch_files, self.batch_slots)
+                if sid in self.pending_retest_slots or sid not in self.batch_results
+            ]
+            completed_count = len(self.batch_files) - len(pending_pairs)
+
+            if 0 < len(pending_pairs) < len(self.batch_files) and completed_count > 0:
+                msg_box = QMessageBox(self)
+                msg_box.setWindowTitle("选择检测范围")
+                msg_box.setText(
+                    f"当前批次共 {len(self.batch_files)} 张图像：\n"
+                    f"• 已检测保留: {completed_count} 张\n"
+                    f"• 新增/待复测: {len(pending_pairs)} 张\n\n"
+                    "请选择本次质检范围："
+                )
+                btn_inc = msg_box.addButton(f"仅检测新增/待复测 ({len(pending_pairs)} 张)", QMessageBox.ButtonRole.AcceptRole)
+                btn_all = msg_box.addButton(f"全部重新检测 ({len(self.batch_files)} 张)", QMessageBox.ButtonRole.ActionRole)
+                btn_cancel = msg_box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                msg_box.setDefaultButton(btn_inc)
+                msg_box.exec()
+
+                clicked = msg_box.clickedButton()
+                if clicked == btn_cancel:
+                    return
+                if clicked == btn_inc:
+                    queue = [p[0] for p in pending_pairs]
+                    slot_ids = [p[1] for p in pending_pairs]
+                else:
+                    queue = list(self.batch_files)
+                    slot_ids = list(self.batch_slots)
+            else:
+                queue = list(self.batch_files)
+                slot_ids = list(self.batch_slots)
         else:
-            # 若是单图且进行了裁剪，写入临时文件传递给算法
+            # 若是单图且进行了裁剪，写入临时文件传递给算法（文件名带 slot_id 避免碰撞）
+            cur_sid = self._current_slot_id() or "single"
             if self.is_image_cropped:
                 temp_dir = tempfile.gettempdir()
-                temp_path = os.path.join(temp_dir, f"xray_crop_{os.path.basename(self.current_img_path)}")
+                temp_path = os.path.join(temp_dir, f"xray_crop_{cur_sid}_{os.path.basename(self.current_img_path)}")
                 cv2.imencode(".jpg", self.active_cv_mat)[1].tofile(temp_path)
                 self.crop_temp_map[temp_path] = self.current_img_path
                 target_path = temp_path
             else:
                 target_path = self.current_img_path
             queue = [target_path]
+            slot_ids = [self._current_slot_id()]
 
+        self._run_inspection_queue(queue, slot_ids=slot_ids)
+
+    def _run_inspection_queue(self, queue: list[str], slot_ids: list[str] | None = None, start_index: int = 0):
+        """统一启动质检工作线程"""
+        if not queue:
+            return
         self.panel_control.set_running_state(True)
         self.panel_control.set_dirty_state(False)
         self.progress_bar.show()
         self.progress_bar.setRange(0, len(queue))
         self.progress_bar.setValue(0)
         self.is_auto_follow_inspection = True
-        self.current_inspecting_index = 0
+        self.current_inspecting_index = start_index
 
         # 启动工作线程
-        self.worker = InspectionWorker(queue, self.config, self)
-        self.worker.sig_started.connect(self._handle_worker_started)
+        self.worker = InspectionWorker(queue, self.config, self, slot_ids=slot_ids)
+        self.worker.sig_started_slot.connect(self._handle_worker_started_slot)
         self.worker.sig_progress.connect(self._handle_worker_progress)
         self.worker.sig_single_finished.connect(self._handle_single_result)
         self.worker.sig_batch_finished.connect(self._handle_batch_finished)
@@ -1323,16 +1852,19 @@ class MainWindow(QMainWindow):
             self.worker.cancel()
             self.is_auto_follow_inspection = False
 
-    def _handle_worker_started(self, img_path: str):
+    def _handle_worker_started_slot(self, slot_id: str, img_path: str):
         orig_path = self.crop_temp_map.get(img_path, img_path)
-        for idx, fp in enumerate(self.batch_files):
-            if _same_file_path(fp, orig_path):
-                self.current_inspecting_index = idx
-                self.thumbnail_bar.set_item_status(idx, "inspecting")
-                # 只有在保持“实时跟随”模式下，才自动将主视口切换至当前正在质检的图像
-                if self.is_auto_follow_inspection:
-                    self.navigate_to_image(idx, during_inspection=True)
-                break
+        idx = self._index_of_slot(slot_id)
+        if idx < 0:
+            for i, fp in enumerate(self.batch_files):
+                if _same_file_path(fp, orig_path):
+                    idx = i
+                    break
+        if idx >= 0:
+            self.current_inspecting_index = idx
+            self.thumbnail_bar.set_item_status(idx, "inspecting")
+            if self.is_auto_follow_inspection:
+                self.navigate_to_image(idx, during_inspection=True)
 
         if self.is_auto_follow_inspection:
             self.lbl_status_msg.setText(f"正在质检: {os.path.basename(orig_path)}...")
@@ -1346,30 +1878,53 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(current)
 
     def _handle_single_result(self, result: dict):
-        """单张质检完成，保存结果并动态刷新"""
+        """单张质检完成，保存结果并动态刷新（按 slot_id 精确写入，避免同名文件串台）"""
         raw_path = result.get("input_image_path", self.current_img_path)
         img_path = self.crop_temp_map.get(raw_path, raw_path)
         result["input_image_path"] = img_path
-        self.batch_results[img_path] = result
+
+        slot_id = result.get("slot_id") or ""
+        idx = self._index_of_slot(slot_id)
+        if idx < 0:
+            for i, fp in enumerate(self.batch_files):
+                if _same_file_path(fp, img_path):
+                    idx = i
+                    slot_id = self.batch_slots[i] if i < len(self.batch_slots) else ""
+                    break
+        if slot_id:
+            self.batch_results[slot_id] = result
+            was_pending_retest = slot_id in self.pending_retest_slots
+            self.pending_retest_slots.discard(slot_id)
+        else:
+            was_pending_retest = False
+
+        self.has_unsaved_project_changes = True
+        self._refresh_project_status_badge()
+        if self.report_version > 0:
+            self.dirty_since_last_report = True
+            note = f"{'复测' if was_pending_retest else '重测'}: {os.path.basename(img_path)}"
+            if note not in self.retest_notes:
+                self.retest_notes.append(note)
+        else:
+            self.dirty_since_last_report = True
 
         # 核心判定修复：根据当前设定的算法判废阈值，精确重算该图最终质量状态 (PASS / NG)
         temp_session = InspectionSession()
+        is_current_slot = (slot_id == self._current_slot_id()) if slot_id else _same_file_path(img_path, self.current_img_path)
         temp_session.load_from_pipeline_result(
             image_path=img_path,
-            raw_mat=self.active_cv_mat if _same_file_path(img_path, self.current_img_path) else None,
+            raw_mat=self.active_cv_mat if is_current_slot else None,
             result=result,
             ng_void_thresh=self.config.ng_void_threshold,
             undersize_thresh=self.config.undersize_threshold,
         )
         status_str = temp_session.board_status  # "PASS" 或 "NG"，与看板结果 100% 严格一致
 
-        for idx, fp in enumerate(self.batch_files):
-            if _same_file_path(fp, img_path):
-                self.thumbnail_bar.set_item_status(idx, status_str)
-                break
+        if idx >= 0:
+            self.thumbnail_bar.set_item_status(idx, status_str)
 
-        # 如果当前视口正停留在该图像上，立即渲染矢量标注与数据
-        if _same_file_path(img_path, self.current_img_path):
+        # 如果当前视口正停留在该槽位上，立即渲染矢量标注与数据
+        if is_current_slot:
             self.session = temp_session
             self.session.elapsed_ms = result.get("elapsed_ms", 0.0)
 
@@ -1387,44 +1942,114 @@ class MainWindow(QMainWindow):
 
             # 3. 刷新明细表格
             self.panel_defect_table.load_data(self.session.solder_records)
+        self._refresh_project_status_badge()
 
     def _handle_batch_finished(self, results_list: list):
         self.panel_control.set_running_state(False)
         self.progress_bar.hide()
         self.is_auto_follow_inspection = False
         self.current_inspecting_index = -1
+
+        # 若任务中途被终止，复位仍停留在 "inspecting" 的卡片状态
+        for idx, card in enumerate(self.thumbnail_bar.cards):
+            if card.status == "inspecting":
+                sid = self.batch_slots[idx] if idx < len(self.batch_slots) else ""
+                if sid in self.pending_retest_slots:
+                    self.thumbnail_bar.set_item_status(idx, "RETEST")
+                elif sid in self.batch_results:
+                    res = self.batch_results[sid]
+                    tmp = InspectionSession()
+                    tmp.load_from_pipeline_result(
+                        image_path=self.batch_files[idx],
+                        raw_mat=None,
+                        result=res,
+                        ng_void_thresh=self.config.ng_void_threshold,
+                        undersize_thresh=self.config.undersize_threshold,
+                    )
+                    rev = self.batch_review_overrides.get(sid, {})
+                    if rev:
+                        self._apply_cached_reviews(tmp, rev)
+                        tmp.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
+                    self.thumbnail_bar.set_item_status(idx, tmp.board_status)
+                else:
+                    self.thumbnail_bar.set_item_status(idx, "pending")
+
+        self._refresh_project_status_badge()
         pass_count = sum(1 for c in self.thumbnail_bar.cards if c.status.startswith("PASS"))
         ng_count = sum(1 for c in self.thumbnail_bar.cards if c.status == "NG")
-        self.lbl_status_msg.setText(f"批量质检全部完成: 共 {len(self.thumbnail_bar.cards)} 张 | 合格 {pass_count} 张 | 缺陷 {ng_count} 张")
+        self.lbl_status_msg.setText(f"批量质检完成: 共 {len(self.thumbnail_bar.cards)} 张 | 合格 {pass_count} 张 | 缺陷 {ng_count} 张")
 
     # ==============================================================
     # ================= 🌟 [人工复核误检消除与闭环联动] =============
     # ==============================================================
     @staticmethod
     def _apply_cached_reviews(sess: InspectionSession, cached_rev: dict):
-        """将缓存的复核状态（含 PASS 真误检 与 IGNORED 软件误检）恢复到指定会话"""
-        for b_idx, stat in cached_rev.get("balls", {}).items():
-            sess.manual_review_ball(b_idx, stat)
+        """将缓存的复核状态（含 PASS 真误检、IGNORED 软件误检、复核原因/时间戳与隐藏状态）恢复到指定会话"""
+        for b_idx_raw, val in cached_rev.get("balls", {}).items():
+            try:
+                b_idx = int(b_idx_raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(val, dict):
+                sess.manual_review_ball(
+                    b_idx,
+                    val.get("status", "PASS"),
+                    reason=val.get("reason", ""),
+                    timestamp=val.get("timestamp", ""),
+                )
+            else:
+                sess.manual_review_ball(b_idx, val)
+
+        for hidden_idx_raw in cached_rev.get("hidden_balls", []):
+            try:
+                h_idx = int(hidden_idx_raw)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= h_idx <= len(sess.solder_records):
+                sess.solder_records[h_idx - 1].is_user_hidden = True
+
         bridges_rev = cached_rev.get("bridges", {})
         if isinstance(bridges_rev, dict):
-            for br_idx, stat in bridges_rev.items():
+            for br_idx_raw, stat in bridges_rev.items():
+                try:
+                    br_idx = int(br_idx_raw)
+                except (TypeError, ValueError):
+                    continue
                 sess.manual_review_bridge(br_idx, True, is_ignored=(stat == "IGNORED"))
         else:
-            for br_idx in bridges_rev:
+            for br_idx_raw in bridges_rev:
+                try:
+                    br_idx = int(br_idx_raw)
+                except (TypeError, ValueError):
+                    continue
                 sess.manual_review_bridge(br_idx, True, is_ignored=False)
 
     def _sync_review_ui_and_cache(self, status_msg: str = ""):
-        """同步当前会话复核状态至缓存字典并刷新画布、看板、表格与缩略图"""
-        cur_path = self.current_img_path
+        """同步当前会话复核状态至缓存字典并刷新画布、看板、表格与缩略图（仅修改复核不触发报告版本升级）"""
+        cur_sid = self._current_slot_id()
         balls_map = {}
+        hidden_balls = []
         for r in self.session.solder_records:
             if r.is_manually_reviewed and r.manual_status in ("PASS", "IGNORED"):
-                balls_map[r.index] = r.manual_status
+                balls_map[str(r.index)] = {
+                    "status": r.manual_status,
+                    "reason": r.review_reason,
+                    "timestamp": r.review_timestamp,
+                }
+            if getattr(r, "is_user_hidden", False):
+                hidden_balls.append(r.index)
         bridges_map = {}
         for b_idx, b in enumerate(self.session.bridge_defects):
             if b.get("is_reviewed_pass", False):
-                bridges_map[b_idx] = "IGNORED" if b.get("is_ignored", False) else "PASS"
-        self.batch_review_overrides[cur_path] = {"balls": balls_map, "bridges": bridges_map}
+                bridges_map[str(b_idx)] = "IGNORED" if b.get("is_ignored", False) else "PASS"
+        if cur_sid:
+            self.batch_review_overrides[cur_sid] = {
+                "balls": balls_map,
+                "bridges": bridges_map,
+                "hidden_balls": hidden_balls,
+            }
+        self.has_unsaved_project_changes = True
+        self._refresh_project_status_badge()
 
         self.canvas.refresh_solder_items()
         stats = self.session.get_summary_stats()
@@ -1520,12 +2145,12 @@ class MainWindow(QMainWindow):
             return
 
         # 同步追加到批量结果缓存，确保切图与批量导出不丢失补检焊球
-        cur_path = self.current_img_path
-        if cur_path:
-            for p, res in self.batch_results.items():
-                if _same_file_path(p, cur_path) and isinstance(res, dict):
-                    res.setdefault("void_details", []).extend(added_items)
-                    break
+        cur_sid = self._current_slot_id()
+        res = self.batch_results.get(cur_sid)
+        if isinstance(res, dict):
+            res.setdefault("void_details", []).extend(added_items)
+        self.has_unsaved_project_changes = True
+        self._refresh_project_status_badge()
 
         self.canvas.load_inspection_overlay(
             records=self.session.solder_records,
@@ -1607,12 +2232,8 @@ class MainWindow(QMainWindow):
         self.panel_defect_table.refresh_table()
 
         # 2. 联动刷新所有已完成检测的批量卡片 PASS/NG 状态
-        for idx, fp in enumerate(self.batch_files):
-            cached_res = None
-            for p, r in self.batch_results.items():
-                if _same_file_path(p, fp):
-                    cached_res = r
-                    break
+        for idx, (fp, sid) in enumerate(zip(self.batch_files, self.batch_slots)):
+            cached_res = self.batch_results.get(sid)
             if cached_res is not None:
                 tmp = InspectionSession()
                 tmp.load_from_pipeline_result(
@@ -1623,11 +2244,7 @@ class MainWindow(QMainWindow):
                     undersize_thresh=undersize_thresh,
                 )
                 # 恢复该工件的历史人工复核记录
-                cached_rev = {}
-                for rev_p, rev_v in self.batch_review_overrides.items():
-                    if _same_file_path(rev_p, fp):
-                        cached_rev = rev_v
-                        break
+                cached_rev = self.batch_review_overrides.get(sid, {})
                 if cached_rev:
                     self._apply_cached_reviews(tmp, cached_rev)
                     tmp.re_evaluate(ng_void_thresh, undersize_thresh)
@@ -1695,14 +2312,15 @@ class MainWindow(QMainWindow):
     # ================= 🌟 [双模报告导出] ===========================
     # ==============================================================
     def _collect_completed_batch_items(self) -> list[dict]:
-        """收集所有已完成质检的工件数据列表 (严格保持 batch_files 队列顺序)"""
+        """收集所有已完成质检的工件数据列表 (严格保持 batch_files 队列顺序与槽位隔离)"""
         items = []
-        for fp in self.batch_files:
-            # 1. 若当前视口正停留在该图且已有结果，优先直接取当前活跃 session (包含最新交互复核修改)
+        cur_sid = self._current_slot_id()
+        for fp, sid in zip(self.batch_files, self.batch_slots):
+            # 1. 若当前视口正停留在该槽位且已有结果，优先直接取当前活跃 session (包含最新交互复核修改)
             if (
                 self.session
                 and self.session.solder_records
-                and _same_file_path(fp, self.current_img_path)
+                and sid == cur_sid
             ):
                 items.append({
                     "image_name": os.path.basename(fp),
@@ -1714,12 +2332,8 @@ class MainWindow(QMainWindow):
                 })
                 continue
 
-            # 2. 从 self.batch_results 查找该图历史检测结果
-            cached_res = None
-            for p, r in self.batch_results.items():
-                if _same_file_path(p, fp):
-                    cached_res = r
-                    break
+            # 2. 从 self.batch_results 按 slot_id 查找该槽位历史检测结果
+            cached_res = self.batch_results.get(sid)
 
             if cached_res is not None:
                 tmp_sess = InspectionSession()
@@ -1732,13 +2346,8 @@ class MainWindow(QMainWindow):
                 )
                 tmp_sess.elapsed_ms = cached_res.get("elapsed_ms", 0.0)
 
-                # 恢复该工件的人工复核覆盖记录 (支持路径大小写与正反斜杠鲁棒匹配)
-                cached_rev = {}
-                for rev_p, rev_v in self.batch_review_overrides.items():
-                    if _same_file_path(rev_p, fp):
-                        cached_rev = rev_v
-                        break
-
+                # 恢复该槽位的人工复核覆盖记录
+                cached_rev = self.batch_review_overrides.get(sid, {})
                 if cached_rev:
                     self._apply_cached_reviews(tmp_sess, cached_rev)
                     tmp_sess.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
@@ -1759,6 +2368,42 @@ class MainWindow(QMainWindow):
                 })
 
         return items
+
+    def _resolve_export_version(self) -> tuple[int, str, str]:
+        """
+        计算本次导出报告的版本号与变更说明：
+        - 首次导出 -> v1.0
+        - 已有报告且发生过新检测/局部复测/替换/追加 -> 递增为 v2.0, v3.0 ...
+        - 已有报告且未发生新检测/复测（含仅人工复核微调）-> 沿用当前版本号
+        """
+        if self.report_version <= 0:
+            ver_num = 1
+        elif self.dirty_since_last_report:
+            ver_num = self.report_version + 1
+        else:
+            ver_num = self.report_version
+
+        ver_tag = f"v{ver_num}.0"
+        notes = list(dict.fromkeys(self.retest_notes))
+        note_str = "；".join(notes[:5])
+        if len(notes) > 5:
+            note_str += f" 等共 {len(notes)} 项"
+        return ver_num, ver_tag, note_str
+
+    def _commit_report_exported(self, ver_num: int, ver_tag: str, report_type: str, save_path: str, note_str: str):
+        """记录报告导出完成，锁定版本号并清空本轮变更摘要"""
+        self.report_version = ver_num
+        self.dirty_since_last_report = False
+        self.retest_notes.clear()
+        self.has_unsaved_project_changes = True
+        self._refresh_project_status_badge()
+        self.report_history.append({
+            "version": ver_tag,
+            "type": report_type,
+            "exported_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "file_name": os.path.basename(save_path),
+            "note": note_str,
+        })
 
     def export_pdf(self):
         completed_items = self._collect_completed_batch_items()
@@ -1800,8 +2445,9 @@ class MainWindow(QMainWindow):
             export_as_batch = False
 
         if export_as_batch:
+            ver_num, ver_tag, note_str = self._resolve_export_version()
             now_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            default_name = f"X射线_Batch_Report_{now_tag}.pdf"
+            default_name = f"X射线_Batch_Report_{ver_tag}_{now_tag}.pdf"
             save_path, _ = QFileDialog.getSaveFileName(
                 self,
                 "批量合并导出 PDF 工业质检单",
@@ -1856,13 +2502,16 @@ class MainWindow(QMainWindow):
                         batch_product_name=product_name,
                         batch_folder_name=folder_name,
                         progress_callback=on_pdf_progress,
+                        report_version=ver_tag,
+                        version_note=note_str or None,
                     )
+                    self._commit_report_exported(ver_num, ver_tag, "PDF", save_path, note_str)
                     progress.close()
-                    self.lbl_status_msg.setText(f"批量 PDF 报告导出完成: {os.path.basename(save_path)}")
+                    self.lbl_status_msg.setText(f"批量 PDF 报告 ({ver_tag}) 导出完成: {os.path.basename(save_path)}")
                     QMessageBox.information(
                         self,
                         "导出成功",
-                        f"已成功将 {len(completed_items)} 张工件质检单合并导出至单份 PDF 文件:\n{save_path}"
+                        f"已成功将 {len(completed_items)} 张工件质检单合并导出至单份 PDF 文件 ({ver_tag}):\n{save_path}"
                     )
                 except Exception as e:
                     progress.close()
@@ -1872,8 +2521,9 @@ class MainWindow(QMainWindow):
             if not self.session.solder_records:
                 QMessageBox.information(self, "提示", "当前工件尚未产生质检结果，请先执行质检")
                 return
+            ver_num, ver_tag, note_str = self._resolve_export_version()
             cur_name = os.path.splitext(os.path.basename(self.current_img_path))[0]
-            default_name = f"X射线_Report_{cur_name}.pdf"
+            default_name = f"X射线_Report_{cur_name}_{ver_tag}.pdf"
             save_path, _ = QFileDialog.getSaveFileName(
                 self,
                 "导出 PDF 工业质检单",
@@ -1921,9 +2571,12 @@ class MainWindow(QMainWindow):
                         bridge_defects=self.session.bridge_defects,
                         product_name=user_product_name or None,
                         progress_callback=on_single_pdf_progress,
+                        report_version=ver_tag,
+                        version_note=note_str or None,
                     )
+                    self._commit_report_exported(ver_num, ver_tag, "PDF(单图)", save_path, note_str)
                     progress.close()
-                    QMessageBox.information(self, "导出成功", f"PDF 质检单已保存至:\n{save_path}")
+                    QMessageBox.information(self, "导出成功", f"PDF 质检单 ({ver_tag}) 已保存至:\n{save_path}")
                 except Exception as e:
                     progress.close()
                     QMessageBox.critical(self, "导出失败", f"生成 PDF 报告失败: {e}")
@@ -1967,8 +2620,9 @@ class MainWindow(QMainWindow):
             export_as_batch = False
 
         if export_as_batch:
+            ver_num, ver_tag, note_str = self._resolve_export_version()
             now_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            default_name = f"X射线_Batch_Details_{now_tag}.xlsx"
+            default_name = f"X射线_Batch_Details_{ver_tag}_{now_tag}.xlsx"
             save_path, _ = QFileDialog.getSaveFileName(
                 self,
                 "批量合并导出 Excel 原始数据明细表",
@@ -1999,13 +2653,16 @@ class MainWindow(QMainWindow):
                         save_path=save_path,
                         batch_items=completed_items,
                         progress_callback=on_excel_progress,
+                        report_version=ver_tag,
+                        version_note=note_str or None,
                     )
+                    self._commit_report_exported(ver_num, ver_tag, "Excel", save_path, note_str)
                     progress.close()
-                    self.lbl_status_msg.setText(f"批量 Excel 报表导出完成: {os.path.basename(save_path)}")
+                    self.lbl_status_msg.setText(f"批量 Excel 报表 ({ver_tag}) 导出完成: {os.path.basename(save_path)}")
                     QMessageBox.information(
                         self,
                         "导出成功",
-                        f"已成功将 {len(completed_items)} 张工件质检数据合并导出至单一 Excel 文件 (多 Sheet 结构):\n{save_path}"
+                        f"已成功将 {len(completed_items)} 张工件质检数据合并导出至单一 Excel 文件 ({ver_tag}):\n{save_path}"
                     )
                 except Exception as e:
                     progress.close()
@@ -2015,8 +2672,9 @@ class MainWindow(QMainWindow):
             if not self.session.solder_records:
                 QMessageBox.information(self, "提示", "当前工件尚未产生质检结果，请先执行质检")
                 return
+            ver_num, ver_tag, note_str = self._resolve_export_version()
             cur_name = os.path.splitext(os.path.basename(self.current_img_path))[0]
-            default_name = f"X射线_Details_{cur_name}.xlsx"
+            default_name = f"X射线_Details_{cur_name}_{ver_tag}.xlsx"
             save_path, _ = QFileDialog.getSaveFileName(
                 self,
                 "导出 Excel 原始数据明细表",
@@ -2049,9 +2707,12 @@ class MainWindow(QMainWindow):
                         summary_stats=self.session.get_summary_stats(),
                         records=self.session.solder_records,
                         progress_callback=on_single_excel_progress,
+                        report_version=ver_tag,
+                        version_note=note_str or None,
                     )
+                    self._commit_report_exported(ver_num, ver_tag, "Excel(单图)", save_path, note_str)
                     progress.close()
-                    QMessageBox.information(self, "导出成功", f"Excel 数据表已保存至:\n{save_path}")
+                    QMessageBox.information(self, "导出成功", f"Excel 数据表 ({ver_tag}) 已保存至:\n{save_path}")
                 except Exception as e:
                     progress.close()
                     QMessageBox.critical(self, "导出失败", f"生成 Excel 表格失败: {e}")

@@ -31,6 +31,7 @@ from desktop_app.core.hardware_sniff import hardware_sniffer
 class InspectionWorker(QThread):
     """单张 / 批量质检工作线程"""
     sig_started = Signal(str)                  # 当前正在质检的图片路径
+    sig_started_slot = Signal(str, str)        # 当前正在质检的 (slot_id, 图片路径)
     sig_single_finished = Signal(dict)         # 单张质检完成 (携带 result 字典)
     sig_progress = Signal(int, int, str)       # 进度 (当前张数, 总张数, 当前文件名)
     sig_batch_finished = Signal(list)          # 批量完成 (携带全部 result 列表)
@@ -42,9 +43,11 @@ class InspectionWorker(QThread):
         image_paths: List[str],
         config: InspectionConfig,
         parent=None,
+        slot_ids: Optional[List[str]] = None,
     ):
         super().__init__(parent)
         self.image_paths = list(image_paths)
+        self.slot_ids = list(slot_ids) if slot_ids and len(slot_ids) == len(image_paths) else ["" for _ in image_paths]
         self.config = config
         self._is_cancelled = False
 
@@ -64,13 +67,14 @@ class InspectionWorker(QThread):
         self.sig_log.emit(f"[INFO] 运算引擎激活: {status_text}")
 
         results_list = []
-        for idx, img_path in enumerate(self.image_paths, start=1):
+        for idx, (img_path, slot_id) in enumerate(zip(self.image_paths, self.slot_ids), start=1):
             if self._is_cancelled:
                 self.sig_log.emit("[ABORT] 任务已被用户手动终止")
                 break
 
             fname = os.path.basename(img_path)
             self.sig_started.emit(img_path)
+            self.sig_started_slot.emit(slot_id, img_path)
             self.sig_progress.emit(idx, total, fname)
             self.sig_log.emit(f"[{idx}/{total}] 正在质检: {fname} (模式: {self.config.inspection_mode})...")
 
@@ -92,6 +96,8 @@ class InspectionWorker(QThread):
                 elapsed_ms = (time.time() - t_start) * 1000.0
                 result["elapsed_ms"] = round(elapsed_ms, 1)
                 result["input_image_path"] = img_path
+                if slot_id:
+                    result["slot_id"] = slot_id
 
                 results_list.append(result)
                 self.sig_single_finished.emit(result)

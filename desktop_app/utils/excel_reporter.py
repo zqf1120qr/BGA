@@ -159,6 +159,8 @@ def export_inspection_excel(
     summary_stats: Dict[str, Any],
     records: List[SolderBallRecord],
     progress_callback: Optional[Any] = None,
+    report_version: Optional[str] = None,
+    version_note: Optional[str] = None,
 ):
     """单张图像质检数据导出为 Excel 表格"""
     import openpyxl
@@ -211,6 +213,13 @@ def export_inspection_excel(
     ws_summary["A1"] = "X射线 工业检测分析报表"
     ws_summary["A1"].font = font_title
     ws_summary.merge_cells("A1:D1")
+    if report_version:
+        ver_text = f"报告版本: {report_version}"
+        if version_note:
+            ver_text += f" | 变更说明: {version_note}"
+        ws_summary["A2"] = ver_text
+        ws_summary["A2"].font = Font(name="微软雅黑", size=10, bold=True, color="475569")
+        ws_summary.merge_cells("A2:D2")
 
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     summary_rows = [
@@ -265,6 +274,8 @@ def export_batch_inspection_excel(
     batch_items: List[Dict[str, Any]],
     batch_summary: Optional[Dict[str, Any]] = None,
     progress_callback: Optional[Any] = None,
+    report_version: Optional[str] = None,
+    version_note: Optional[str] = None,
 ):
     """
     批量检测结果合并导出至单一 Excel 文件 (多 Sheet 结构):
@@ -343,6 +354,13 @@ def export_batch_inspection_excel(
     ws_batch["A1"] = "X射线 批量工业质检综合汇总报表"
     ws_batch["A1"].font = font_main_title
     ws_batch.merge_cells("A1:K1")
+    if report_version:
+        ver_text = f"报告版本: {report_version}"
+        if version_note:
+            ver_text += f" | 变更说明: {version_note}"
+        ws_batch["A2"] = ver_text
+        ws_batch["A2"].font = Font(name="微软雅黑", size=10, bold=True, color="475569")
+        ws_batch.merge_cells("A2:K2")
 
     # 宏观指标卡片
     overview_cards = [

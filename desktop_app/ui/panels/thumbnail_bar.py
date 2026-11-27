@@ -16,11 +16,12 @@ import cv2
 import numpy as np
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImageReader, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QContextMenuEvent, QFont, QImageReader, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -67,6 +68,9 @@ def _generate_thumb_pixmap(file_path: str, max_w: int = 80, max_h: int = 48) -> 
 class ThumbnailCard(QFrame):
     """单张图像微缩预览胶卷卡片"""
     sig_clicked = Signal(int)
+    sig_retest = Signal(int)
+    sig_replace = Signal(int)
+    sig_remove = Signal(int)
 
     def __init__(self, index: int, file_path: str, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -191,6 +195,18 @@ class ThumbnailCard(QFrame):
                 border-radius: 3px;
                 padding: 0px 2px;
             """)
+        elif clean_status == "RETEST":
+            self.lbl_badge.setText("待复测")
+            self.lbl_badge.setToolTip("【当前状态: 待复测】\n该板卡已替换或标记待局部复测")
+            self.lbl_badge.setStyleSheet("""
+                background-color: #78350f;
+                color: #fbbf24;
+                font-size: 9px;
+                font-weight: bold;
+                border: none;
+                border-radius: 3px;
+                padding: 0px 1px;
+            """)
         else:
             self.lbl_badge.setText("待检")
             self.lbl_badge.setToolTip("【当前状态: 待检测】\n等待启动执行质检任务")
@@ -234,10 +250,46 @@ class ThumbnailCard(QFrame):
         else:
             super().mousePressEvent(event)
 
+    def contextMenuEvent(self, event: QContextMenuEvent):
+        menu = QMenu(self)
+        menu.setStyleSheet("""
+            QMenu {
+                background-color: #0f172a;
+                color: #e2e8f0;
+                border: 1px solid #334155;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 6px 14px;
+                border-radius: 4px;
+            }
+            QMenu::item:selected {
+                background-color: #1e3a5f;
+                color: #38bdf8;
+            }
+        """)
+        act_retest = menu.addAction("仅复测此板")
+        act_replace = menu.addAction("替换图像并重测...")
+        menu.addSeparator()
+        act_remove = menu.addAction("从当前批次移除")
+
+        chosen = menu.exec(event.globalPos())
+        if chosen == act_retest:
+            self.sig_retest.emit(self.index)
+        elif chosen == act_replace:
+            self.sig_replace.emit(self.index)
+        elif chosen == act_remove:
+            self.sig_remove.emit(self.index)
+
 
 class BatchThumbnailBar(QFrame):
     """批量质检底栏：导航切换器与图像缩略图胶卷"""
     sig_image_selected = Signal(int)
+    sig_retest_requested = Signal(int)
+    sig_replace_image_requested = Signal(int)
+    sig_remove_image_requested = Signal(int)
+    sig_retest_all_ng = Signal()
+    sig_batch_replace_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -290,6 +342,30 @@ class BatchThumbnailBar(QFrame):
         nav_row.addWidget(self.lbl_hint)
         nav_row.addStretch()
 
+        # 局部复测与批量返修替换快捷按钮
+        self.btn_retest_ng = QPushButton("复测NG板")
+        self.btn_retest_ng.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_retest_ng.setToolTip("仅重新检测当前批次中判定为 NG 的板卡")
+        self.btn_retest_ng.setStyleSheet(
+            "QPushButton { background-color: #451a03; color: #fbbf24; border: 1px solid #92400e; "
+            "border-radius: 4px; font-size: 11px; padding: 2px 8px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #78350f; }"
+        )
+        self.btn_retest_ng.clicked.connect(self.sig_retest_all_ng.emit)
+
+        self.btn_batch_replace = QPushButton("批量替换返修图")
+        self.btn_batch_replace.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_batch_replace.setToolTip("选择一个返修目录，按文件名自动替换当前批次中对应的板卡并设为待复测")
+        self.btn_batch_replace.setStyleSheet(
+            "QPushButton { background-color: #0f172a; color: #38bdf8; border: 1px solid #334155; "
+            "border-radius: 4px; font-size: 11px; padding: 2px 8px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #1e293b; border-color: #38bdf8; }"
+        )
+        self.btn_batch_replace.clicked.connect(self.sig_batch_replace_requested.emit)
+
+        nav_row.addWidget(self.btn_retest_ng)
+        nav_row.addWidget(self.btn_batch_replace)
+
         # 批次质量指标徽章
         self.lbl_badge_total = QLabel("总数: 0")
         self.lbl_badge_total.setStyleSheet("background-color: #1e293b; color: #94a3b8; font-size: 11px; padding: 2px 7px; border-radius: 4px; font-weight: 500;")
@@ -332,6 +408,14 @@ class BatchThumbnailBar(QFrame):
         self.scroll_area.setWidget(self.cards_container)
         main_layout.addWidget(self.scroll_area)
 
+    def _create_card(self, idx: int, fp: str) -> ThumbnailCard:
+        card = ThumbnailCard(index=idx, file_path=fp, parent=self.cards_container)
+        card.sig_clicked.connect(self._handle_card_clicked)
+        card.sig_retest.connect(self.sig_retest_requested.emit)
+        card.sig_replace.connect(self.sig_replace_image_requested.emit)
+        card.sig_remove.connect(self.sig_remove_image_requested.emit)
+        return card
+
     def load_images(self, file_paths: List[str]):
         """加载批量图像列表，动态构建胶卷卡片"""
         self.clear()
@@ -339,8 +423,7 @@ class BatchThumbnailBar(QFrame):
         total = len(file_paths)
 
         for idx, fp in enumerate(file_paths):
-            card = ThumbnailCard(index=idx, file_path=fp, parent=self.cards_container)
-            card.sig_clicked.connect(self._handle_card_clicked)
+            card = self._create_card(idx, fp)
             self.cards_layout.addWidget(card)
             self.cards.append(card)
 
@@ -355,6 +438,68 @@ class BatchThumbnailBar(QFrame):
             self.lbl_counter.setText("[ 0 / 0 ]  无待检图像")
             self.btn_prev.setEnabled(False)
             self.btn_next.setEnabled(False)
+
+    def append_images(self, new_paths: List[str]):
+        """向现有胶卷末尾追加新图像卡片（不清空已有状态）"""
+        if not new_paths:
+            return
+        start_idx = len(self.cards)
+        for offset, fp in enumerate(new_paths):
+            idx = start_idx + offset
+            self.image_paths.append(fp)
+            card = self._create_card(idx, fp)
+            self.cards_layout.addWidget(card)
+            self.cards.append(card)
+        self.lbl_badge_total.setText(f"总数: {len(self.cards)}")
+        if 0 <= self.current_index < len(self.cards):
+            self.set_current_index(self.current_index, scroll_to=False)
+        elif self.cards:
+            self.set_current_index(0)
+        self._recalculate_badge_counts()
+
+    def replace_image(self, index: int, new_path: str):
+        """原地替换指定槽位的图像预览与路径，状态重置为待复测"""
+        if not (0 <= index < len(self.cards)):
+            return
+        self.image_paths[index] = new_path
+        old_card = self.cards[index]
+        was_selected = old_card.is_selected
+
+        new_card = self._create_card(index, new_path)
+        new_card.set_status("RETEST")
+        new_card.set_selected(was_selected)
+
+        self.cards_layout.replaceWidget(old_card, new_card)
+        old_card.deleteLater()
+        self.cards[index] = new_card
+
+        if self.current_index == index:
+            total = len(self.cards)
+            self.lbl_counter.setText(f"[ {index + 1} / {total} ]  {os.path.basename(new_path)}")
+        self._recalculate_badge_counts()
+
+    def remove_image(self, index: int):
+        """移除指定槽位的卡片并同步重排后续索引"""
+        if not (0 <= index < len(self.cards)):
+            return
+        card = self.cards.pop(index)
+        self.image_paths.pop(index)
+        self.cards_layout.removeWidget(card)
+        card.deleteLater()
+
+        for i, c in enumerate(self.cards):
+            c.index = i
+        self.lbl_badge_total.setText(f"总数: {len(self.cards)}")
+        self._recalculate_badge_counts()
+
+        if not self.cards:
+            self.current_index = -1
+            self.lbl_counter.setText("[ 0 / 0 ]  无待检图像")
+            self.btn_prev.setEnabled(False)
+            self.btn_next.setEnabled(False)
+        else:
+            next_idx = min(index, len(self.cards) - 1)
+            self.set_current_index(next_idx, scroll_to=True)
 
     def clear(self):
         """清空胶卷与卡片"""

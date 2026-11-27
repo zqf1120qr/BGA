@@ -30,6 +30,10 @@ from PySide6.QtWidgets import (
 class ControlActionPanel(QFrame):
     sig_open_image = Signal(str)           # 打开单图 (文件路径)
     sig_open_folder = Signal(str)          # 打开批量目录 (文件夹路径)
+    sig_append_images = Signal(list)       # 追加图像到当前批次 (文件路径列表)
+    sig_save_project = Signal()            # 保存质检工程包 (.bga)
+    sig_save_project_as = Signal()         # 另存为质检工程包 (.bga)
+    sig_open_project = Signal(str)         # 打开质检工程包 (.bga)
     sig_enter_crop = Signal()              # 请求进入裁剪模式
     sig_confirm_crop = Signal()            # 确认裁剪
     sig_cancel_crop = Signal()             # 取消裁剪
@@ -77,6 +81,33 @@ class ControlActionPanel(QFrame):
         btn_row_img.addWidget(self.btn_open_img)
         btn_row_img.addWidget(self.btn_open_dir)
         card_image_layout.addLayout(btn_row_img)
+
+        btn_row_proj = QHBoxLayout()
+        btn_row_proj.setSpacing(6)
+        self.btn_append_imgs = QPushButton("追加图像")
+        self.btn_append_imgs.setMinimumHeight(30)
+        self.btn_append_imgs.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_append_imgs.setToolTip("向当前批次队列追加新板卡图像（保留已有检测与人工复核结果）")
+        self.btn_append_imgs.clicked.connect(self._select_append_images)
+
+        self.btn_open_proj = QPushButton("打开工程")
+        self.btn_open_proj.setMinimumHeight(30)
+        self.btn_open_proj.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_proj.setToolTip("打开 .bga 质检工程包，恢复历史检测与复核进度（支持跨电脑迁移）")
+        self.btn_open_proj.clicked.connect(self._select_open_project)
+
+        self.btn_save_proj = QPushButton("保存工程")
+        self.btn_save_proj.setMinimumHeight(30)
+        self.btn_save_proj.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save_proj.setToolTip("保存为 .bga 工程文件 (Ctrl+S 保存 / Ctrl+Shift+S 或右键另存为)")
+        self.btn_save_proj.clicked.connect(self.sig_save_project.emit)
+        self.btn_save_proj.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_save_proj.customContextMenuRequested.connect(self._show_save_project_menu)
+
+        btn_row_proj.addWidget(self.btn_append_imgs)
+        btn_row_proj.addWidget(self.btn_open_proj)
+        btn_row_proj.addWidget(self.btn_save_proj)
+        card_image_layout.addLayout(btn_row_proj)
 
         # 当前工件与硬件参数指标网格 (与右侧 ResultGridFrame 保持 100% 相同视觉质感)
         file_card = QFrame()
@@ -249,6 +280,9 @@ class ControlActionPanel(QFrame):
         self.btn_stop.setVisible(running)
         self.btn_open_img.setEnabled(not running)
         self.btn_open_dir.setEnabled(not running)
+        self.btn_append_imgs.setEnabled(not running)
+        self.btn_open_proj.setEnabled(not running)
+        self.btn_save_proj.setEnabled(not running)
         self.btn_crop.setEnabled(not running)
 
     def set_dirty_state(self, dirty: bool):
@@ -291,6 +325,37 @@ class ControlActionPanel(QFrame):
         )
         if folder_path:
             self.sig_open_folder.emit(folder_path)
+
+    def _select_append_images(self):
+        file_paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择要追加到当前批次的 X射线 图像",
+            "",
+            "图像文件 (*.jpg *.jpeg *.png *.bmp *.tif);;所有文件 (*.*)"
+        )
+        if file_paths:
+            self.sig_append_images.emit(file_paths)
+
+    def _select_open_project(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "打开 BGA 质检工程包",
+            "",
+            "BGA 质检工程 (*.bga *.zip);;所有文件 (*.*)"
+        )
+        if file_path:
+            self.sig_open_project.emit(file_path)
+
+    def _show_save_project_menu(self, pos):
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        act_save = menu.addAction("保存工程 (Ctrl+S)")
+        act_save_as = menu.addAction("工程另存为... (Ctrl+Shift+S)")
+        chosen = menu.exec(self.btn_save_proj.mapToGlobal(pos))
+        if chosen == act_save:
+            self.sig_save_project.emit()
+        elif chosen == act_save_as:
+            self.sig_save_project_as.emit()
 
     def _on_enter_crop(self):
         self.show_crop_actions(True)

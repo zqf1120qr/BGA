@@ -202,6 +202,8 @@ def _build_batch_xray_cover_flowables(
     overview_key: str = "bga_batch_overview",
     folder_name: str = "/",
     void_threshold: Optional[float] = None,
+    report_version: Optional[str] = None,
+    version_note: Optional[str] = None,
 ) -> list:
     """
     构建批量报告的封面/总览页: 100% 遵照优化后的《X 射线检测报告》标准格式
@@ -225,7 +227,12 @@ def _build_batch_xray_cover_flowables(
     # 顶部空隙与标题间距优化 (整页居中舒展，消除底部空白)
     flowables.append(Spacer(1, 20))
     flowables.append(Paragraph("X 射线检测报告", styles["title"]))
-    flowables.append(Spacer(1, 16))
+    if report_version:
+        ver_line = f"报告版本: {report_version}"
+        if version_note:
+            ver_line += f"  ({version_note})"
+        flowables.append(Paragraph(f"<font color='#475569'>{ver_line}</font>", styles["cell_center"]))
+    flowables.append(Spacer(1, 14))
 
     # 2. 统计计算各项指标
     total_boards = len(batch_items)
@@ -477,6 +484,8 @@ def _build_single_item_flowables(
     back_to_overview_key: Optional[str] = None,
     bridge_defects: Optional[List[Dict[str, Any]]] = None,
     product_name: Optional[str] = None,
+    report_version: Optional[str] = None,
+    version_note: Optional[str] = None,
 ) -> list:
     """
     构建单个工件图像的质检报告页流元素:
@@ -515,6 +524,11 @@ def _build_single_item_flowables(
             flowables.append(Spacer(1, 3))
     else:
         flowables.append(Paragraph("X射线检测分析报告单", styles["title"]))
+        if report_version:
+            ver_line = f"报告版本: {report_version}"
+            if version_note:
+                ver_line += f"  ({version_note})"
+            flowables.append(Paragraph(f"<font color='#475569'>{ver_line}</font>", styles["cell_center"]))
         flowables.append(Spacer(1, 3))
 
     # 剔除软件误检（非焊点/干扰），确保其彻底不进入报告统计、清单与判定
@@ -923,6 +937,8 @@ def export_inspection_pdf(
     bridge_defects: List[Dict[str, Any]] | None = None,
     product_name: Optional[str] = None,
     progress_callback: Optional[Any] = None,
+    report_version: Optional[str] = None,
+    version_note: Optional[str] = None,
 ):
     """单张图像质检报告导出为 PDF (100% 遵照定制单片模板规范)"""
     from reportlab.lib.pagesizes import A4
@@ -969,6 +985,8 @@ def export_inspection_pdf(
         bookmark_key="bga_single_overview",
         bridge_defects=bridge_defects,
         product_name=product_name,
+        report_version=report_version,
+        version_note=version_note,
     )
 
     if progress_callback:
@@ -991,6 +1009,8 @@ def export_batch_inspection_pdf(
     batch_product_name: Optional[str] = None,
     batch_folder_name: Optional[str] = None,
     progress_callback: Optional[Any] = None,
+    report_version: Optional[str] = None,
+    version_note: Optional[str] = None,
 ):
     """
     批量检测结果合并导出至单一 PDF 文件 (全新工业报告体系):
@@ -1042,6 +1062,8 @@ def export_batch_inspection_pdf(
         font_name=font_name,
         overview_key=overview_key,
         folder_name=folder_name,
+        report_version=report_version,
+        version_note=version_note,
     )
     story.extend(cover_flowables)
 

@@ -370,7 +370,13 @@ class InspectionSession:
         # 4. 执行初始判定
         self.re_evaluate(ng_void_thresh, undersize_thresh)
 
-    def manual_review_ball(self, ball_index: int, new_status: Optional[str] = "PASS", reason: str = ""):
+    def manual_review_ball(
+        self,
+        ball_index: int,
+        new_status: Optional[str] = "PASS",
+        reason: str = "",
+        timestamp: str = "",
+    ):
         """人工复核单个焊球状态。new_status 可为 'PASS'(真误检)、'IGNORED'(软件误检/非焊点) 或 None(撤销)"""
         if 1 <= ball_index <= len(self.solder_records):
             rec = self.solder_records[ball_index - 1]
@@ -388,8 +394,11 @@ class InspectionSession:
                     rec.review_reason = "软件误检 (非焊点/干扰)"
                 else:
                     rec.review_reason = "人工复核排除误检"
-                import datetime
-                rec.review_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                if timestamp:
+                    rec.review_timestamp = timestamp
+                else:
+                    import datetime
+                    rec.review_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def apply_ball_review(self, ball_index: int, mode: Optional[str], reason: str = "") -> Optional[str]:
         """显式设置焊球复核模式: 'PASS' / 'IGNORED' / 'RESTORE'(或 None)"""
