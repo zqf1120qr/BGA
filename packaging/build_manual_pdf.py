@@ -259,45 +259,45 @@ def _build_ui_layout_diagram(avail_w: float, reg_font: str, bold_font: str) -> T
         "UIStatus", fontName=reg_font, fontSize=8.0, leading=12.0, textColor=colors.HexColor("#e2e8f0")
     )
 
-    col_w = [avail_w * 0.25, avail_w * 0.46, avail_w * 0.29]
+    col_w = [avail_w * 0.27, avail_w * 0.44, avail_w * 0.29]
 
     top_bar = Paragraph(
-        f'<font name="{bold_font}">顶部自定义标题栏</font>　|　产品标识 · 视口模式与透明度 · 适应窗口 / 1:1 / 放大 / 缩小 / 恢复标注 · 窗口控制',
+        f'<font name="{bold_font}">顶部自定义标题栏 &amp; 响应式工具栏</font>　|　视图模式 · 标注透明度(10%~100%) · 适应窗口 / 1:1 / 放大 / 缩小 / 恢复标注(窄窗自动折叠至“更多”) · 窗口控制',
         s_bar_title,
     )
     left_panel = Paragraph(
-        f'<font name="{bold_font}" color="#0284c7">左侧控制面板</font><br/>'
-        '• 打开单张图片<br/>'
-        '• 批量检测目录<br/>'
-        '• 框选局部区域 (ROI)<br/>'
-        '• 开始 / 终止质检任务<br/>'
-        '• 导出 PDF / Excel 报表',
+        f'<font name="{bold_font}" color="#0284c7">左侧控制与参数面板</font><br/>'
+        '• 单图 / 批量目录 / 追加图像<br/>'
+        '• 打开 / 保存 .bga 质检工程<br/>'
+        '• 产品名称 · ROI 裁剪 · 智能补检<br/>'
+        '• 检测维度与三项阈值步进调谐<br/>'
+        '• 配方管理 · 执行质检 · 导出报表',
         s_panel_item,
     )
     center_panel = Paragraph(
         f'<font name="{bold_font}" color="#0284c7">中央高清交互视口</font><br/>'
         '• 矢量抗锯齿高清渲染画布<br/>'
         '• 滚轮焦点缩放 / 拖拽无级漫游<br/>'
-        '• 焊球悬停微探针悬浮卡 (Hover HUD)<br/>'
-        '• 长按 Space 空格键瞬时原图透视对比<br/>'
-        '• R 键快捷切换人工复核状态',
+        '• 悬停微探针 (面积/空洞率/位号)<br/>'
+        '• 点选/框选补检 · 单击消隐标注<br/>'
+        '• Space 透视原图 · 右键/R 复核',
         s_panel_item,
     )
     right_panel = Paragraph(
-        f'<font name="{bold_font}" color="#0284c7">右侧质检与参数面板</font><br/>'
-        '• 检测模式与阈值调谐<br/>'
-        '• 配方保存 / 恢复 / 导入导出<br/>'
-        '• 整板 PASS / NG 结论卡<br/>'
-        '• 缺陷分类统计仪表盘<br/>'
-        '• 缺陷焊球明细定位表',
+        f'<font name="{bold_font}" color="#0284c7">右侧结果看板与缺陷表</font><br/>'
+        '• 整板 PASS / PASS(复核) / NG 卡<br/>'
+        '• 焊球总数与多维缺陷统计网格<br/>'
+        '• 全部 / 不良 / 已排除 过滤标签<br/>'
+        '• 按 JEDEC 位号排序的明细表<br/>'
+        '• 面积(px²)显示 · 一键误检/忽略',
         s_panel_item,
     )
     thumb_bar = Paragraph(
-        f'<font name="{bold_font}" color="#0f172a">底部批量缩略图栏</font>　|　多图队列快速预览与 PASS / NG 状态角标（支持 ← / → 方向键极速切图）',
+        f'<font name="{bold_font}" color="#0f172a">底部批量缩略图胶卷栏</font>　|　← / → 极速切图 · 复测NG板 · 批量替换返修图 · 右键单板复测/替换/移除 · PASS / NG / 待复测 角标',
         s_strip_dark,
     )
     status_bar = Paragraph(
-        f'<font name="{bold_font}">底部状态栏</font>　|　实时操作提示　·　当前缩放比例　·　硬件加速引擎状态徽章（GPU / CPU）',
+        f'<font name="{bold_font}">底部状态栏</font>　|　实时状态提示　·　工程与报告版本徽章　·　硬件引擎徽章 (GPU / CPU)　·　缩放比例 &amp; 进度条',
         s_status,
     )
 
@@ -568,7 +568,7 @@ def build_manual_pdf(
     story.append(Paragraph(
         "说明：本手册面向生产现场操作员（OP）、品保工程师（QE）及 IT 运维部署人员编写，"
         "全面覆盖独立离线发行包（X-Ray_AI_Inspector）的安装部署、日常作业 SOP、参数配方、"
-        "合规报表导出、模型热替换及出厂静默自检验收规范。",
+        "智能补检与双轨人工复核、.bga 工程归档与返修增量复测、合规报表版本管控、模型热替换及出厂静默自检验收规范。",
         cover_note_style,
     ))
     story.append(PageBreak())
@@ -614,7 +614,9 @@ def build_manual_pdf(
             if code_lines:
                 raw_code_joined = "\n".join(code_lines)
                 # 特殊优化：4.1 主界面功能分区框图用矢量合并单元格表格渲染，彻底对齐
-                if "[顶部自定义标题栏]" in raw_code_joined and "[左侧控制面板]" in raw_code_joined:
+                if "[顶部自定义标题栏]" in raw_code_joined and (
+                    "[左侧控制面板]" in raw_code_joined or "[左侧控制与参数面板]" in raw_code_joined
+                ):
                     story.append(Spacer(1, 4))
                     story.append(_build_ui_layout_diagram(avail_w, reg_font, bold_font))
                     story.append(Spacer(1, 8))
