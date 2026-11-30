@@ -23,6 +23,14 @@ from typing import Any, Dict, List, Optional, Tuple, TypedDict
 import cv2
 import numpy as np
 
+try:
+    from utils.tool_kit import is_solder_truncated_by_image_border
+except ImportError:
+    try:
+        from backend.utils.tool_kit import is_solder_truncated_by_image_border
+    except ImportError:
+        is_solder_truncated_by_image_border = None
+
 # 保证在 Windows 控制台下正常输出 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     try:
@@ -100,6 +108,17 @@ def _normalize_solder_inputs(solder_inputs: List[Dict[str, Any]]) -> List[Dict[s
 
         if r < 3.0:
             continue
+
+        # 兜底过滤：若调用方直接传入未过滤的原始焊球且携带 image_size，跳过图像边缘截断的残缺焊球
+        img_size = item.get("image_size")
+        if (
+            is_solder_truncated_by_image_border is not None
+            and isinstance(img_size, (tuple, list))
+            and len(img_size) >= 2
+        ):
+            iw, ih = int(img_size[0]), int(img_size[1])
+            if is_solder_truncated_by_image_border(cx=cx, cy=cy, radius=r, img_w=iw, img_h=ih):
+                continue
 
         normalized.append({
             "index": idx + 1,

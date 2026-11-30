@@ -3108,3 +3108,65 @@ def suppress_overlapping_solder_points(
     kept_set = set(kept_indices)
     kept = [points[i] for i in range(len(points)) if i in kept_set]
     return kept, removed
+
+
+def is_solder_truncated_by_image_border(
+    cx: float,
+    cy: float,
+    radius: float,
+    img_w: int,
+    img_h: int,
+    ref_radius: Optional[float] = None,
+    min_edge_ratio: float = 0.82,
+    max_cut_area_ratio: float = 0.10,
+    clamped_edge_tol_px: float = 1.5,
+) -> bool:
+    """
+    判断候选焊球是否因贴近图像四条边界（上/下/左/右）而被截断、未拍摄完整。
+
+    物理与几何依据：
+    1. 若圆心到任意一条图像边界的距离小于 `min_edge_ratio * radius`（默认 0.82r，
+       对应单边被裁掉超过 ~4.4% 面积），说明焊球已明显出界截断；
+    2. 若焊球位于图像四角附近、同时被两条相邻边界轻微截断，当累计弓形截断面积占比
+       超过 `max_cut_area_ratio`（默认 10%）时，同样视为未拍全；
+    3. 若提供同阵列标准参考半径 `ref_radius`，对于被图像边界挤压导致检测半径偏小
+       （`radius < 0.88 * ref_radius`）、外沿紧贴图像边界且圆心距边 `< 0.78 * ref_radius`
+       的残缺焊球，亦精准识别为边界截断目标（不影响图像内部真实少锡虚焊球）。
+    """
+    r = float(radius or 0.0)
+    if img_w <= 0 or img_h <= 0 or r <= 0.0:
+        return False
+
+    cx_f = float(cx)
+    cy_f = float(cy)
+    dists = (
+        cx_f,
+        cy_f,
+        float(img_w - 1) - cx_f,
+        float(img_h - 1) - cy_f,
+    )
+    min_edge = min(dists)
+
+    # 条件 1: 单边明显出界截断
+    if min_edge < float(min_edge_ratio) * r:
+        return True
+
+    # 条件 2: 多边（角部）累计弓形截断面积占比过高
+    cut_ratio_sum = 0.0
+    for d in dists:
+        if d < r:
+            k = max(-1.0, min(1.0, d / r))
+            cut_ratio_sum += (math.acos(k) - k * math.sqrt(max(0.0, 1.0 - k * k))) / math.pi
+    if cut_ratio_sum > float(max_cut_area_ratio):
+        return True
+
+    # 条件 3: 图像边缘截断导致包围框/拟合半径被压扁的半颗残缺焊球
+    if ref_radius is not None and float(ref_radius) > 0.0:
+        ref_r = float(ref_radius)
+        if r < 0.88 * ref_r:
+            edge_gap = min_edge - r
+            if edge_gap <= max(float(clamped_edge_tol_px), 0.16 * ref_r) and min_edge < 0.78 * ref_r:
+                return True
+
+    return False
+

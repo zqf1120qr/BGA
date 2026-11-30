@@ -32,6 +32,7 @@ try:
         compute_image_intensity_bounds,
         evaluate_solder_ball_authenticity,
         filter_points_by_bga_cluster,
+        is_solder_truncated_by_image_border,
         suppress_overlapping_solder_points,
     )
 except ImportError:
@@ -39,6 +40,7 @@ except ImportError:
         compute_image_intensity_bounds,
         evaluate_solder_ball_authenticity,
         filter_points_by_bga_cluster,
+        is_solder_truncated_by_image_border,
         suppress_overlapping_solder_points,
     )
 
@@ -173,11 +175,13 @@ class GridNodeRefineConfig:
     void_dilate_iter: int = 1
     void_delete_loose_existing: bool = True
 
-    # v5: X-ray 实心焊球物理真实性校验 + 非交叉冲突消解 + 旋转不变局部阵列聚类收口
-    # 拦截通孔/斜拍8字过孔、SMD 贴片半暗端头、空白 PCB 纹理、重叠假点及孤立非阵列干扰元素
+    # v5: X-ray 实心焊球物理真实性校验 + 非交叉冲突消解 + 旋转不变局部阵列聚类收口 + 图像边界残缺焊球剔除
+    # 拦截通孔/斜拍8字过孔、SMD 贴片半暗端头、空白 PCB 纹理、重叠假点、孤立非阵列干扰元素及图像边缘未拍全的残缺焊球
     enable_authenticity_filter: bool = True
     enable_overlap_suppression: bool = True
     enable_bga_cluster_filter: bool = True
+    enable_border_truncation_filter: bool = True
+    border_min_edge_ratio: float = 0.82
     cluster_min_points: int = 6
 
     # 调试
@@ -1490,19 +1494,22 @@ def _apply_authenticity_and_cluster_filter(
     gray: Optional[np.ndarray] = None,
     img_p15: Optional[float] = None,
     img_p85: Optional[float] = None,
+    grid_radius_by_id: Optional[Dict[int, float]] = None,
 ) -> Tuple[List[PointDict], List[PointDict], Dict[str, int]]:
     """
-    对候选焊球执行最终的 X-ray 物理真实性校验与旋转不变 BGA 阵列集群校验。
+    对候选焊球执行最终的 X-ray 物理真实性校验、非交叉消解、旋转不变 BGA 阵列集群校验
+    以及图像四边未拍全截断焊球剔除。
     同时覆盖已拟合正交网格和未拟合网格（如 45° 斜拍旋转 BGA 或纯无 BGA 干扰图）两种路径。
     """
     if not points:
-        return [], [], {"auth_removed": 0, "overlap_removed": 0, "cluster_removed": 0}
+        return [], [], {"auth_removed": 0, "overlap_removed": 0, "cluster_removed": 0, "border_removed": 0}
 
     cur_points = list(points)
     removed: List[PointDict] = []
     auth_removed_cnt = 0
     overlap_removed_cnt = 0
     cluster_removed_cnt = 0
+    border_removed_cnt = 0
 
     if cfg.enable_authenticity_filter and image_bgr is not None:
         if gray is None or img_p15 is None or img_p85 is None:
@@ -1540,10 +1547,42 @@ def _apply_authenticity_and_cluster_filter(
             cluster_removed_cnt = len(clus_rem)
         cur_points = clus_kept
 
+    if cfg.enable_border_truncation_filter and image_bgr is not None and cur_points:
+        img_h, img_w = image_bgr.shape[:2]
+        border_kept: List[PointDict] = []
+        for p in cur_points:
+            cx, cy = _center(p)
+            r = _radius(p)
+            gid = p.get("GridId")
+            ref_r: Optional[float] = None
+            if gid is not None and grid_radius_by_id is not None and int(gid) in grid_radius_by_id:
+                ref_r = float(grid_radius_by_id[int(gid)])
+            else:
+                dr = float(p.get("draw_radius", 0.0) or 0.0)
+                if dr > 0.0:
+                    ref_r = dr
+            if is_solder_truncated_by_image_border(
+                cx=cx,
+                cy=cy,
+                radius=r,
+                img_w=img_w,
+                img_h=img_h,
+                ref_radius=ref_r,
+                min_edge_ratio=float(cfg.border_min_edge_ratio),
+            ):
+                q = dict(p)
+                q["RejectReason"] = "image_border_truncated"
+                removed.append(q)
+                border_removed_cnt += 1
+            else:
+                border_kept.append(p)
+        cur_points = border_kept
+
     return cur_points, removed, {
         "auth_removed": int(auth_removed_cnt),
         "overlap_removed": int(overlap_removed_cnt),
         "cluster_removed": int(cluster_removed_cnt),
+        "border_removed": int(border_removed_cnt),
     }
 
 
@@ -1763,6 +1802,20 @@ def refine_points_by_grid_nodes(
                 if not (small_gap_ok or large_gap_ok):
                     continue
 
+                # 禁止在图像四条边界截断处补出未拍全的残缺焊球
+                if cfg.enable_border_truncation_filter:
+                    img_h_add, img_w_add = image_bgr.shape[:2]
+                    if is_solder_truncated_by_image_border(
+                        cx=gx,
+                        cy=gy,
+                        radius=grid.radius_ref,
+                        img_w=img_w_add,
+                        img_h=img_h_add,
+                        ref_radius=grid.radius_ref,
+                        min_edge_ratio=float(cfg.border_min_edge_ratio),
+                    ):
+                        continue
+
                 # 补点前强制校验物理真实性，杜绝将过孔/空白/SMD 端头补成焊点
                 if cfg.enable_authenticity_filter:
                     add_auth_ok, _, _ = evaluate_solder_ball_authenticity(
@@ -1784,8 +1837,15 @@ def refine_points_by_grid_nodes(
                 added.append(p_add)
 
     final_points = kept + added
+    grid_radius_by_id = {int(g.grid_id): float(g.radius_ref) for g in grids}
     final_points, extra_rem, extra_stat = _apply_authenticity_and_cluster_filter(
-        image_bgr, final_points, cfg, gray=gray_img, img_p15=img_p15, img_p85=img_p85
+        image_bgr,
+        final_points,
+        cfg,
+        gray=gray_img,
+        img_p15=img_p15,
+        img_p85=img_p85,
+        grid_radius_by_id=grid_radius_by_id,
     )
     if extra_rem:
         removed.extend(extra_rem)
@@ -1821,6 +1881,7 @@ def refine_points_by_grid_nodes(
         "auth_removed_count": int(extra_stat["auth_removed"]),
         "overlap_removed_count": int(extra_stat["overlap_removed"]),
         "cluster_removed_count": int(extra_stat["cluster_removed"]),
+        "border_removed_count": int(extra_stat["border_removed"]),
     }
     return final_points, removed, added, meta
 

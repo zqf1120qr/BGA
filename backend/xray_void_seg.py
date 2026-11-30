@@ -22,6 +22,7 @@ try:
     from utils.tool_kit import (
         compute_image_intensity_bounds,
         evaluate_solder_ball_authenticity,
+        is_solder_truncated_by_image_border,
     )
 except ImportError:
     print("[WARNING] 未找到 detector 模块，请确保项目结构正确或其在系统路径下。")
@@ -1089,6 +1090,22 @@ def predict_and_generate_mask(
             geom["fr"] = float(fr2)
             geom["score"] = float(score2)
 
+    # Pass 2.25: 剔除贴近图像四边且未拍摄完整的截断焊球（避免被误检或因截断面积缩水误判为虚焊/少锡）
+    for idx, geom in enumerate(geoms):
+        if geom is None:
+            continue
+        gid = geom.get("grid_id")
+        ref_r = grid_med_r.get(int(gid)) if (gid is not None and int(gid) in grid_med_r) else None
+        if is_solder_truncated_by_image_border(
+            cx=float(geom["fx"]),
+            cy=float(geom["fy"]),
+            radius=float(geom["fr"]),
+            img_w=w_img,
+            img_h=h_img,
+            ref_radius=ref_r,
+        ):
+            geoms[idx] = None
+
     # Pass 2.5: 精修焊球几何非交叉约束（彻底消除重复吸附圆、离网间隙侵占，并对密集封装相邻真焊球做相切微缩保护）
     _resolve_refined_solder_overlaps(valid_solders, geoms)
 
@@ -1178,6 +1195,17 @@ def _is_valid_solder_candidate(
     """
     h_img, w_img = gray.shape[:2]
     if fit_score < 0.22 or fr < max(4.0, nominal_r * 0.52) or fr > nominal_r * 1.65:
+        return False
+
+    # 0. 拒绝位于图像四条边界处未拍摄完整的截断焊球（避免补检出半颗焊球并误判虚焊）
+    if is_solder_truncated_by_image_border(
+        cx=fx,
+        cy=fy,
+        radius=fr,
+        img_w=w_img,
+        img_h=h_img,
+        ref_radius=nominal_r,
+    ):
         return False
 
     # 1. 统一接入 X-ray 实心焊球物理真实性评估器（精准拦截白心过孔、斜拍 8 字过孔、SMD 端头与空白区）
