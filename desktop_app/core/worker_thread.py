@@ -17,12 +17,13 @@ from typing import List, Optional
 
 from PySide6.QtCore import QThread, Signal
 
-# 确保 backend 模块可被导入
-current_dir = os.path.dirname(os.path.abspath(__file__))
-project_root = os.path.dirname(os.path.dirname(current_dir))
-backend_dir = os.path.join(project_root, "backend")
-if backend_dir not in sys.path:
-    sys.path.insert(0, backend_dir)
+# 确保源码模式下 backend 模块可被导入（打包模式下模块已在 PYZ 根命名空间中，禁止注入 _MEIPASS/backend）
+if not getattr(sys, "frozen", False):
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    project_root = os.path.dirname(os.path.dirname(current_dir))
+    backend_dir = os.path.join(project_root, "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
 
 from desktop_app.app_config import InspectionConfig
 from desktop_app.core.hardware_sniff import hardware_sniffer

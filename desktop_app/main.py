@@ -34,26 +34,39 @@ if getattr(sys, "frozen", False):
     project_root = base_dir
     backend_dir = os.path.join(base_dir, "backend")
     desktop_dir = os.path.join(base_dir, "desktop_app")
+
+    # 打包模式下所有 Python 模块（含 backend 下的 models/utils/detector/xray_*）
+    # 均已平铺在 PYZ 根命名空间中，严禁将 _MEIPASS/backend 置于 sys.path，
+    # 否则 PyInstaller 6.x 的 PyiFrozenFinder 会为该目录附加 "backend." 前缀，
+    # 导致 import utils.datasets 被劫持查找不存在的 backend.utils.datasets。
+    while backend_dir in sys.path:
+        sys.path.remove(backend_dir)
+    if os.path.exists(project_root):
+        while project_root in sys.path:
+            sys.path.remove(project_root)
+        sys.path.insert(0, project_root)
+    while desktop_dir in sys.path:
+        sys.path.remove(desktop_dir)
 else:
     desktop_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(desktop_dir)
     backend_dir = os.path.join(project_root, "backend")
 
-# 1. 优先将 backend 目录置于 sys.path 最前端，确保 YOLO 底层模块 models/utils 纯正解析
-if os.path.exists(backend_dir):
-    while backend_dir in sys.path:
-        sys.path.remove(backend_dir)
-    sys.path.insert(0, backend_dir)
+    # 1. 优先将 backend 目录置于 sys.path 最前端，确保 YOLO 底层模块 models/utils 纯正解析
+    if os.path.exists(backend_dir):
+        while backend_dir in sys.path:
+            sys.path.remove(backend_dir)
+        sys.path.insert(0, backend_dir)
 
-# 2. 将 project_root 紧随其后，确保以 desktop_app.* 完整命名空间导入
-if os.path.exists(project_root):
-    while project_root in sys.path:
-        sys.path.remove(project_root)
-    sys.path.insert(1, project_root)
+    # 2. 将 project_root 紧随其后，确保以 desktop_app.* 完整命名空间导入
+    if os.path.exists(project_root):
+        while project_root in sys.path:
+            sys.path.remove(project_root)
+        sys.path.insert(1, project_root)
 
-# 3. 核心隔离：移除脚本默认注入的当前所在目录 desktop_dir，防止 desktop_app 内部子目录污染根命名空间
-while desktop_dir in sys.path:
-    sys.path.remove(desktop_dir)
+    # 3. 核心隔离：移除脚本默认注入的当前所在目录 desktop_dir，防止 desktop_app 内部子目录污染根命名空间
+    while desktop_dir in sys.path:
+        sys.path.remove(desktop_dir)
 
 # Windows 任务栏专属独立 AppUserModelID 注册 (消除系统默认通用白框图标)
 if sys.platform == "win32":

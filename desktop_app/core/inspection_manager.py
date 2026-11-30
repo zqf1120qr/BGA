@@ -290,7 +290,7 @@ class InspectionSession:
         insufficient_stats = result.get("insufficient_stats", {}) or {}
         ref_area = float(insufficient_stats.get("reference_area") or 0.0)
         if ref_area <= 0.0 and raw_areas:
-            from backend.xray_insufficient_detect import compute_reference_area
+            from xray_insufficient_detect import compute_reference_area
             ref_area = compute_reference_area(np.array(raw_areas, dtype=np.float64), "trimmed_mean")
         if ref_area > 0.0:
             for rec, raw_a in zip(self.solder_records, raw_areas):
@@ -688,7 +688,7 @@ class InspectionSession:
         if ref_area <= 0.0 and self.raw_pipeline_result:
             ref_area = float((self.raw_pipeline_result.get("insufficient_stats") or {}).get("reference_area") or 0.0)
         if ref_area <= 0.0 and valid_recs:
-            from backend.xray_insufficient_detect import compute_reference_area
+            from xray_insufficient_detect import compute_reference_area
             raw_a = np.array([
                 float(r.solder_area_px) if getattr(r, "solder_area_px", 0) and r.solder_area_px > 0 else r.area
                 for r in valid_recs

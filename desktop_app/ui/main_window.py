@@ -2268,7 +2268,7 @@ class MainWindow(QMainWindow):
     def _handle_supplement_point(self, cx: float, cy: float):
         if self.active_cv_mat is None:
             return
-        from backend.xray_void_seg import detect_single_solder_at_point
+        from xray_void_seg import detect_single_solder_at_point
 
         nominal_r, ref_gray = self._get_supplement_priors()
         res = detect_single_solder_at_point(
@@ -2283,7 +2283,7 @@ class MainWindow(QMainWindow):
     def _handle_supplement_roi(self, roi_box: tuple):
         if self.active_cv_mat is None:
             return
-        from backend.xray_void_seg import detect_solders_in_roi
+        from xray_void_seg import detect_solders_in_roi
 
         nominal_r, ref_gray = self._get_supplement_priors()
         existing = [(r.cx, r.cy) for r in self.session.solder_records if not getattr(r, "is_ignored", False)]

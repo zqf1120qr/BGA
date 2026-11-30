@@ -26,8 +26,11 @@ import numpy as np
 try:
     from utils.tool_kit import is_solder_truncated_by_image_border
 except ImportError:
+    _self_dir = os.path.dirname(os.path.abspath(__file__))
+    if not getattr(sys, "frozen", False) and _self_dir not in sys.path:
+        sys.path.insert(0, _self_dir)
     try:
-        from backend.utils.tool_kit import is_solder_truncated_by_image_border
+        from utils.tool_kit import is_solder_truncated_by_image_border
     except ImportError:
         is_solder_truncated_by_image_border = None
 
