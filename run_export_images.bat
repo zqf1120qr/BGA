@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul 2>nul
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 title X-ray AI Inspector - 客户端风格质检图像批量导出
@@ -14,9 +15,9 @@ REM 1. 优先检测本项目推荐 Anaconda torch 环境
 if not defined PYTHON_EXE if exist "D:\Anaconda3\envs\torch\python.exe" set "PYTHON_EXE=D:\Anaconda3\envs\torch\python.exe"
 
 REM 2. 检测本地虚拟环境 (.venv / venv / env)
-if not defined PYTHON_EXE if exist "%~dp0\.venv\Scripts\python.exe" set "PYTHON_EXE=%~dp0\.venv\Scripts\python.exe"
-if not defined PYTHON_EXE if exist "%~dp0\venv\Scripts\python.exe" set "PYTHON_EXE=%~dp0\venv\Scripts\python.exe"
-if not defined PYTHON_EXE if exist "%~dp0\env\Scripts\python.exe" set "PYTHON_EXE=%~dp0\env\Scripts\python.exe"
+if not defined PYTHON_EXE if exist "%~dp0.venv\Scripts\python.exe" set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
+if not defined PYTHON_EXE if exist "%~dp0venv\Scripts\python.exe" set "PYTHON_EXE=%~dp0venv\Scripts\python.exe"
+if not defined PYTHON_EXE if exist "%~dp0env\Scripts\python.exe" set "PYTHON_EXE=%~dp0env\Scripts\python.exe"
 
 REM 3. 检测当前终端激活的虚拟环境 (VIRTUAL_ENV 或 CONDA_PREFIX)
 if not defined PYTHON_EXE if defined VIRTUAL_ENV if exist "%VIRTUAL_ENV%\Scripts\python.exe" set "PYTHON_EXE=%VIRTUAL_ENV%\Scripts\python.exe"

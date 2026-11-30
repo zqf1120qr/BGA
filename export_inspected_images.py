@@ -101,13 +101,13 @@ def parse_args():
         "--ng-void",
         type=float,
         default=getattr(cfg, "ng_void_threshold", 0.25),
-        help="空洞气泡率超标门槛 (例如 0.25 表示 25%)",
+        help="空洞气泡率超标门槛 (例如 0.25 表示 25%%)",
     )
     parser.add_argument(
         "--undersize",
         type=float,
         default=getattr(cfg, "undersize_threshold", 0.20),
-        help="少锡虚焊面积缩减门槛 (例如 0.20 表示缩减 20%)",
+        help="少锡虚焊面积缩减门槛 (例如 0.20 表示缩减 20%%)",
     )
     parser.add_argument(
         "--reference-mode",
