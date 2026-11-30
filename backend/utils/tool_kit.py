@@ -1,3 +1,4 @@
+import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -2668,3 +2669,343 @@ def grid_add_only_strict(points, image_bgr, pitch_x, pitch_y, tol_ratio=0.28, ca
 
 def grid_add_only(points, image_bgr, pitch_x, pitch_y, tol_ratio=0.28, candidate_support=2, est_r=None):
     return grid_add_only_strict(points, image_bgr, pitch_x, pitch_y, tol_ratio=tol_ratio, candidate_support=max(candidate_support, 3), est_r=est_r)
+
+
+def compute_image_intensity_bounds(image_or_gray: np.ndarray) -> Tuple[np.ndarray, float, float]:
+    """
+    计算单通道灰度图及其全局动态范围分位数 (p15, p85)，
+    供实心焊球真实性校验复用，避免在逐点循环中重复转换或计算整图分位数。
+    """
+    if image_or_gray.ndim == 3:
+        gray = cv2.cvtColor(image_or_gray, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image_or_gray
+    # 抽样加速分位数估计，对 1536x1536 大图误差可忽略且耗时 < 1ms
+    h, w = gray.shape[:2]
+    step = max(1, min(h, w) // 256)
+    sample = gray[::step, ::step]
+    p15, p85 = np.percentile(sample, [15, 85])
+    return gray, float(p15), float(p85)
+
+
+def evaluate_solder_ball_authenticity(
+    gray: np.ndarray,
+    cx: float,
+    cy: float,
+    r: float,
+    img_p15: Optional[float] = None,
+    img_p85: Optional[float] = None,
+) -> Tuple[bool, str, Dict[str, float]]:
+    """
+    基于 X-ray 透射物理成像规律评估候选圆是否为真实实心 BGA 焊球。
+
+    重点拦截四类常见假焊点，同时最大程度保护真实焊球（含高空洞率焊球、斜拍旋转 BGA、
+    不同尺寸 BGA 及紧邻背面黑色元器件的焊球）：
+      1. 空白 PCB 纹理 / 极低对比度区域；
+      2. 正拍通孔过孔（亮白中心穿透背景 + 暗铜环）；
+      3. 斜拍 8 字/咖啡豆状双瓣过孔（核心高离散度 + 穿透亮缝）；
+      4. SMD 贴片元件焊端（穿心半暗半亮非对称结构）与图像边缘严重截断圆。
+
+    返回:
+        (is_valid, reject_reason_or_ok, metrics_dict)
+    """
+    if gray is None or gray.size == 0:
+        return False, "auth_empty_image", {}
+    if gray.ndim == 3:
+        gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+
+    h, w = gray.shape[:2]
+    r = float(r)
+    if r < 3.5:
+        return False, "auth_tiny_radius", {}
+
+    # 图像边界严重截断检测：圆心过于贴近图像四边（超过半圆在图外）
+    margin = min(float(cx), float(cy), float(w - 1) - float(cx), float(h - 1) - float(cy))
+    if margin < max(2.0, 0.30 * r):
+        return False, "auth_border_clipped", {}
+
+    if img_p15 is None or img_p85 is None:
+        _, p15_v, p85_v = compute_image_intensity_bounds(gray)
+        img_p15 = p15_v if img_p15 is None else float(img_p15)
+        img_p85 = p85_v if img_p85 is None else float(img_p85)
+
+    pad = int(math.ceil(2.2 * r)) + 2
+    x1 = max(0, int(round(cx - pad)))
+    y1 = max(0, int(round(cy - pad)))
+    x2 = min(w, int(round(cx + pad)))
+    y2 = min(h, int(round(cy + pad)))
+    roi = gray[y1:y2, x1:x2].astype(np.float32)
+    if roi.size < 25:
+        return False, "auth_empty_roi", {}
+
+    lx = float(cx) - float(x1)
+    ly = float(cy) - float(y1)
+    yy, xx = np.indices(roi.shape)
+    dx = xx.astype(np.float32) - lx
+    dy = yy.astype(np.float32) - ly
+    dist = np.sqrt(dx * dx + dy * dy)
+
+    core45 = roi[dist <= 0.45 * r]
+    core58 = roi[dist <= 0.58 * r]
+    in65 = roi[dist <= 0.65 * r]
+    in75 = roi[dist <= 0.75 * r]
+    wall_ring = roi[(dist > 0.48 * r) & (dist <= 0.88 * r)]
+    near_out = roi[(dist > 1.08 * r) & (dist <= 1.55 * r)]
+    far_out = roi[(dist > 1.55 * r) & (dist <= 2.15 * r)]
+
+    if core45.size < 4 or core58.size < 6 or in65.size < 8 or near_out.size < 8:
+        return False, "auth_small_sample", {}
+
+    core45_std = float(np.std(core45))
+    core45_p85 = float(np.percentile(core45, 85))
+    core45_p90 = float(np.percentile(core45, 90))
+
+    core58_med = float(np.median(core58))
+    core58_std = float(np.std(core58))
+    core58_p90 = float(np.percentile(core58, 90))
+
+    in75_p15 = float(np.percentile(in75, 15))
+    wall_p25 = float(np.percentile(wall_ring, 25)) if wall_ring.size >= 4 else in75_p15
+
+    near_p50 = float(np.median(near_out))
+    near_p75 = float(np.percentile(near_out, 75))
+    far_p50 = float(np.median(far_out)) if far_out.size >= 8 else near_p50
+    far_p75 = float(np.percentile(far_out, 75)) if far_out.size >= 8 else near_p75
+
+    bg_ref = max(near_p50, far_p50)
+    bg_p75 = max(near_p75, far_p75)
+    contrast_med = bg_ref - core58_med
+    contrast_p75 = bg_p75 - core58_med
+
+    img_dyn = max(30.0, float(img_p85) - float(img_p15))
+    rel_dark = float(img_p85) - core58_med
+    rel_dark_norm = rel_dark / img_dyn
+
+    # 1. 核心区亮峰穿透率（采用 <=0.58r 避免 YOLO 框略大蹭到焊球外围亮边）
+    bright_pen = (core58_p90 - in75_p15) / max(14.0, bg_ref - in75_p15)
+    bright_thr = bg_ref - 0.30 * max(15.0, bg_ref - in75_p15)
+    near_bg_r = float(np.mean(core58 >= bright_thr))
+
+    # 2. 核心区灰度离散度与对比度比值（区分过孔双瓣亮暗结构与均匀实心焊球）
+    std_to_c = core58_std / max(12.0, contrast_p75)
+
+    # 3. 暗区填充度（以 bg_p75 为基准，抵御紧邻黑电阻拉低局部背景）
+    mid_thr = 0.50 * (in75_p15 + bg_p75)
+    dark_fill = float(np.mean(in65 <= mid_thr))
+    core_dark = float(np.mean(core45 <= mid_thr))
+
+    # 4. 核心区 6 方向半圆不对称度（专抓穿心劈裂的 SMD 贴片端头）
+    in_mask = dist <= 0.60 * r
+    max_half_diff = 0.0
+    for deg in (0, 30, 60, 90, 120, 150):
+        rad = math.radians(deg)
+        proj = dx * math.cos(rad) + dy * math.sin(rad)
+        h1 = roi[in_mask & (proj >= 0)]
+        h2 = roi[in_mask & (proj < 0)]
+        if h1.size >= 3 and h2.size >= 3:
+            diff_val = abs(float(np.mean(h1)) - float(np.mean(h2)))
+            if diff_val > max_half_diff:
+                max_half_diff = diff_val
+    half_asym = max_half_diff / max(14.0, contrast_p75)
+
+    metrics = {
+        "core58_med": round(core58_med, 3),
+        "core58_std": round(core58_std, 3),
+        "core45_std": round(core45_std, 3),
+        "contrast_med": round(contrast_med, 3),
+        "contrast_p75": round(contrast_p75, 3),
+        "bright_pen": round(bright_pen, 4),
+        "near_bg_r": round(near_bg_r, 4),
+        "std_to_c": round(std_to_c, 4),
+        "dark_fill": round(dark_fill, 4),
+        "core_dark": round(core_dark, 4),
+        "half_diff": round(max_half_diff, 3),
+        "half_asym": round(half_asym, 4),
+        "rel_dark": round(rel_dark, 3),
+        "rel_dark_norm": round(rel_dark_norm, 4),
+    }
+
+    # --- 规则 1: 空白 PCB 纹理 / 比外环还亮 / 极低对比度 ---
+    # 防止大图白边拉高 img_p85 导致浅灰空白 PCB 误触发暗核保护
+    if contrast_med <= 2.0 and contrast_p75 < 16.0:
+        return False, "auth_blank_low_contrast", metrics
+    if core58_med >= 175.0 and contrast_med < 15.0:
+        return False, "auth_blank_bright_bg", metrics
+    if contrast_p75 < 10.0 and rel_dark_norm < 0.60:
+        return False, "auth_blank_low_contrast", metrics
+    if contrast_med < 5.0 and dark_fill < 0.72 and rel_dark_norm < 0.45:
+        return False, "auth_blank_low_contrast", metrics
+
+    # --- 强实心暗核保护（防止真焊球因框略大蹭亮边或紧邻黑电阻被误杀） ---
+    ultra_solid_dark_core = (
+        core45_std <= 9.5
+        and core58_med < 165.0
+        and contrast_med >= 10.0
+        and core45_p90 <= float(img_p85) - max(45.0, 0.45 * img_dyn)
+        and (contrast_p75 >= 14.0 or rel_dark_norm >= 0.72)
+        and dark_fill >= 0.75
+    )
+    if ultra_solid_dark_core:
+        return True, "ok_solid_core", metrics
+
+    # --- 规则 2: 通孔/白心过孔强穿透（要求具备显著内部离散度，绝不误杀均匀暗焊球） ---
+    if bright_pen >= 0.72 and near_bg_r >= 0.14 and core58_std >= 11.5 and std_to_c >= 0.22:
+        return False, "auth_via_bright_penetration", metrics
+    if near_bg_r >= 0.28 and dark_fill < 0.78 and core58_std >= 11.0:
+        return False, "auth_via_near_bg_hollow", metrics
+    if (core45_p85 - wall_p25) >= 24.0 and core45_p85 >= (bg_ref - 16.0) and std_to_c >= 0.22 and core58_std >= 12.0:
+        return False, "auth_via_bright_center_ring", metrics
+
+    # --- 规则 3: 斜拍 8 字/咖啡豆状过孔（核心高离散度 + 亮缝穿透） ---
+    if std_to_c >= 0.30 and core58_std >= 17.5 and bright_pen >= 0.48:
+        return False, "auth_via_split_inhomogeneous", metrics
+    if std_to_c >= 0.25 and core58_std >= 19.0 and bright_pen >= 0.44 and rel_dark_norm < 0.55:
+        return False, "auth_via_light_split", metrics
+
+    # --- 规则 4: SMD 贴片半暗半亮焊端（穿心非对称） ---
+    if half_asym >= 0.38 and max_half_diff >= 20.0 and (dark_fill < 0.78 or core58_std >= 18.0) and rel_dark_norm < 0.70:
+        return False, "auth_smd_half_asymmetry", metrics
+    if half_asym >= 0.52 and max_half_diff >= 24.0 and core58_std >= 15.0:
+        return False, "auth_smd_strong_asymmetry", metrics
+
+    # --- 规则 5: 空心环 / 暗区填充不足 ---
+    if dark_fill < 0.54 and rel_dark_norm < 0.70:
+        return False, "auth_non_solid_dark_fill", metrics
+    if core_dark < 0.42 and bright_pen >= 0.50 and core58_std >= 11.0:
+        return False, "auth_hollow_core", metrics
+
+    # --- 规则 6: 极浅灰非焊球（如浅灰过孔/标记） ---
+    if core58_med >= 150.0 and rel_dark_norm < 0.34 and (core58_std >= 12.0 or bright_pen >= 0.45):
+        return False, "auth_too_bright_non_solder", metrics
+
+    return True, "ok", metrics
+
+
+def filter_points_by_bga_cluster(
+    points: List[PointDict],
+    min_cluster_size: int = 6,
+) -> Tuple[List[PointDict], List[PointDict]]:
+    """
+    旋转不变的局部 BGA 阵列集群校验：
+    真实 BGA 焊球以规则二维阵列/局部紧凑群组形式存在（天然支持任意旋转角、多芯片异尺度 BGA 与边界截断阵列）。
+    自动滤除：
+      - 孤立单点与零星贴片元件黑块（簇点数 < min_cluster_size）；
+      - 一维单排大插件焊盘（小簇且呈纯直线分布）；
+      - 环形空心电感/连接器孔阵（小簇且点均匀分布于空心圆环上）；
+      - 间距/半径杂乱且置信度极低的斜拍伪影小簇；
+      - 大阵列内半径异常暴涨的背面元器件巨型误检框（r > 2.0 * 簇中位半径）。
+    """
+    n = len(points)
+    if n == 0:
+        return [], []
+    if n < min_cluster_size:
+        removed_all = []
+        for p in points:
+            q = dict(p)
+            q["RejectReason"] = "bga_cluster_too_small"
+            removed_all.append(q)
+        return [], removed_all
+
+    xy = np.array([[float(p["CenterX"]), float(p["CenterY"])] for p in points], dtype=np.float32)
+    rs = np.array([float(p.get("Radius", 6.0)) for p in points], dtype=np.float32)
+
+    adj: List[List[int]] = [[] for _ in range(n)]
+    nn_dists = np.full(n, np.nan, dtype=np.float32)
+    for i in range(n):
+        d = np.hypot(xy[:, 0] - xy[i, 0], xy[:, 1] - xy[i, 1])
+        r_ratio = rs / max(1e-6, rs[i])
+        d[i] = 1e9
+        min_d = max(4.0, 1.35 * rs[i])
+        max_d = max(14.0, 6.2 * rs[i])
+        nbrs = np.where((d >= min_d) & (d <= max_d) & (r_ratio >= 0.58) & (r_ratio <= 1.72))[0]
+        if nbrs.size > 0:
+            order = nbrs[np.argsort(d[nbrs])[:6]]
+            d0 = float(d[order[0]])
+            nn_dists[i] = d0
+            for j in order:
+                if float(d[j]) <= max(d0 * 1.65, min_d * 1.4):
+                    adj[i].append(int(j))
+                    adj[int(j)].append(i)
+
+    visited = np.zeros(n, dtype=bool)
+    kept: List[PointDict] = []
+    removed: List[PointDict] = []
+
+    def _reject_comp(comp_indices: List[int], reason: str):
+        for idx in comp_indices:
+            q = dict(points[idx])
+            q["RejectReason"] = reason
+            removed.append(q)
+
+    for i in range(n):
+        if visited[i]:
+            continue
+        stack = [i]
+        visited[i] = True
+        comp: List[int] = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in adj[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    stack.append(v)
+
+        if len(comp) < min_cluster_size:
+            _reject_comp(comp, "bga_cluster_isolated")
+            continue
+
+        comp_xy = xy[comp]
+        comp_rs = rs[comp]
+        med_r = float(np.median(comp_rs))
+        comp_nns = nn_dists[comp]
+        comp_nns = comp_nns[np.isfinite(comp_nns)]
+        nn_cv = float(np.std(comp_nns) / max(1e-6, np.mean(comp_nns))) if comp_nns.size >= 3 else 1.0
+
+        centered = comp_xy - np.mean(comp_xy, axis=0, keepdims=True)
+        cov = np.cov(centered.T) if len(comp) >= 3 else np.eye(2)
+        eigvals = np.sort(np.linalg.eigvalsh(cov))
+        minor_std = math.sqrt(max(0.0, float(eigvals[0])))
+        major_std = math.sqrt(max(1e-6, float(eigvals[1])))
+
+        # 小簇 (< 15) 做严格的阵列形态与置信度校验，防止零星元件/电感孔/斜拍阴影成簇
+        if len(comp) < 15:
+            # 1D 单排直线（如一字排开的插件大焊盘）
+            if minor_std < 0.85 * med_r and major_std > 2.5 * med_r:
+                _reject_comp(comp, "bga_cluster_1d_line")
+                continue
+            # 间距杂乱无规律
+            if nn_cv > 0.28:
+                _reject_comp(comp, "bga_cluster_irregular_spacing")
+                continue
+            # 尺寸极不均匀
+            r_cv = float(np.std(comp_rs) / max(1e-6, np.mean(comp_rs)))
+            if r_cv > 0.28:
+                _reject_comp(comp, "bga_cluster_irregular_radius")
+                continue
+            # 空心圆环排列（如圆形连接器/电感周围孔）
+            dists_c = np.hypot(centered[:, 0], centered[:, 1])
+            ring_cv = float(np.std(dists_c) / max(1e-6, np.mean(dists_c)))
+            if len(comp) <= 10 and ring_cv < 0.16 and float(np.min(dists_c)) > 1.5 * med_r:
+                _reject_comp(comp, "bga_cluster_hollow_ring")
+                continue
+            # 极低置信度的斜拍阴影小簇（仅统计模型原生检出点）
+            det_confs = [
+                float(points[idx].get("Conf", 0.0))
+                for idx in comp
+                if not points[idx].get("AddedByGrid", False) and not points[idx].get("AddedByGridNode", False)
+            ]
+            if det_confs and float(np.median(det_confs)) < 0.36 and float(np.max(det_confs)) < 0.52:
+                _reject_comp(comp, "bga_cluster_low_conf_shadow")
+                continue
+
+        # 过滤大簇内半径异常暴涨的背面元器件巨型误检框
+        for idx in comp:
+            if len(comp) >= 12 and float(rs[idx]) > 2.0 * med_r:
+                q = dict(points[idx])
+                q["RejectReason"] = "bga_cluster_oversize_outlier"
+                removed.append(q)
+            else:
+                kept.append(points[idx])
+
+    return kept, removed

@@ -27,6 +27,19 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import cv2
 import numpy as np
 
+try:
+    from utils.tool_kit import (
+        compute_image_intensity_bounds,
+        evaluate_solder_ball_authenticity,
+        filter_points_by_bga_cluster,
+    )
+except ImportError:
+    from .tool_kit import (
+        compute_image_intensity_bounds,
+        evaluate_solder_ball_authenticity,
+        filter_points_by_bga_cluster,
+    )
+
 PointDict = Dict[str, Any]
 
 
@@ -157,6 +170,12 @@ class GridNodeRefineConfig:
     # 扩张一圈可以把边缘零星误检一起压住，但不动强实心焊点。
     void_dilate_iter: int = 1
     void_delete_loose_existing: bool = True
+
+    # v5: X-ray 实心焊球物理真实性校验 + 旋转不变局部阵列聚类收口
+    # 拦截通孔/斜拍8字过孔、SMD 贴片半暗端头、空白 PCB 纹理及孤立非阵列干扰元素
+    enable_authenticity_filter: bool = True
+    enable_bga_cluster_filter: bool = True
+    cluster_min_points: int = 6
 
     # 调试
     attach_node_features: bool = True
@@ -1461,6 +1480,61 @@ def _make_added_point(cx: float, cy: float, r: float, score: Dict[str, Any], fea
 # 主入口：refine
 # -----------------------------
 
+def _apply_authenticity_and_cluster_filter(
+    image_bgr: Optional[np.ndarray],
+    points: List[PointDict],
+    cfg: GridNodeRefineConfig,
+    gray: Optional[np.ndarray] = None,
+    img_p15: Optional[float] = None,
+    img_p85: Optional[float] = None,
+) -> Tuple[List[PointDict], List[PointDict], Dict[str, int]]:
+    """
+    对候选焊球执行最终的 X-ray 物理真实性校验与旋转不变 BGA 阵列集群校验。
+    同时覆盖已拟合正交网格和未拟合网格（如 45° 斜拍旋转 BGA 或纯无 BGA 干扰图）两种路径。
+    """
+    if not points:
+        return [], [], {"auth_removed": 0, "cluster_removed": 0}
+
+    cur_points = list(points)
+    removed: List[PointDict] = []
+    auth_removed_cnt = 0
+    cluster_removed_cnt = 0
+
+    if cfg.enable_authenticity_filter and image_bgr is not None:
+        if gray is None or img_p15 is None or img_p85 is None:
+            gray, img_p15, img_p85 = compute_image_intensity_bounds(image_bgr)
+        auth_kept: List[PointDict] = []
+        for p in cur_points:
+            cx, cy = _center(p)
+            r = _radius(p)
+            ok, reason, _ = evaluate_solder_ball_authenticity(
+                gray, cx, cy, r, img_p15=img_p15, img_p85=img_p85
+            )
+            if ok:
+                auth_kept.append(p)
+            else:
+                q = dict(p)
+                q["RejectReason"] = reason
+                removed.append(q)
+                auth_removed_cnt += 1
+        cur_points = auth_kept
+
+    if cfg.enable_bga_cluster_filter and cur_points:
+        clus_kept, clus_rem = filter_points_by_bga_cluster(
+            cur_points,
+            min_cluster_size=max(3, int(cfg.cluster_min_points)),
+        )
+        if clus_rem:
+            removed.extend(clus_rem)
+            cluster_removed_cnt = len(clus_rem)
+        cur_points = clus_kept
+
+    return cur_points, removed, {
+        "auth_removed": int(auth_removed_cnt),
+        "cluster_removed": int(cluster_removed_cnt),
+    }
+
+
 def refine_points_by_grid_nodes(
     image_bgr: np.ndarray,
     points: List[PointDict],
@@ -1468,19 +1542,39 @@ def refine_points_by_grid_nodes(
 ) -> Tuple[List[PointDict], List[PointDict], List[PointDict], Dict[str, Any]]:
     """输入当前 points，输出：kept_points, removed_points, added_points, meta。
 
-    v3 关键变化：
-      1) 每个 grid node 都先做“实心暗斑”视觉证据判断；
-      2) 连续大块没有实心焊点证据的节点会形成 void mask，禁止补点，并可删除弱证据误检；
-      3) 对密集焊点/过孔混合图，强视觉证据可以跨越大缺口补点，不再只补 1~2 个小缺口；
-      4) grid 拟合不稳时，off-grid 但强视觉像焊点的点默认保留，避免整片漏删。
+    v5 关键增强：
+      1) 保留 v3/v4 的多网格、实心暗斑视觉证据与 void mask 机制；
+      2) 补点阶段同步校验 X-ray 实心焊球物理真实性，杜绝边界/内部过孔被补成焊点；
+      3) 无论是否拟合出正交网格（含无 BGA 干扰图与任意旋转角 BGA），统一执行物理真实性 + 旋转不变阵列聚类收口。
     """
     cfg = cfg or GridNodeRefineConfig()
-    if image_bgr is None or len(points) < cfg.min_points_for_grid:
-        return points, [], [], {"enabled": False, "reason": "not_enough_points"}
+    if image_bgr is None:
+        return points, [], [], {"enabled": False, "reason": "no_image"}
+
+    gray_img, img_p15, img_p85 = compute_image_intensity_bounds(image_bgr)
+
+    if len(points) < cfg.min_points_for_grid:
+        final_pts, extra_rem, extra_stat = _apply_authenticity_and_cluster_filter(
+            image_bgr, points, cfg, gray=gray_img, img_p15=img_p15, img_p85=img_p85
+        )
+        return final_pts, extra_rem, [], {
+            "enabled": False,
+            "reason": "not_enough_points",
+            "auth_removed_count": extra_stat["auth_removed"],
+            "cluster_removed_count": extra_stat["cluster_removed"],
+        }
 
     grids = fit_grid_models(points, cfg)
     if not grids:
-        return points, [], [], {"enabled": False, "reason": "grid_fit_failed"}
+        final_pts, extra_rem, extra_stat = _apply_authenticity_and_cluster_filter(
+            image_bgr, points, cfg, gray=gray_img, img_p15=img_p15, img_p85=img_p85
+        )
+        return final_pts, extra_rem, [], {
+            "enabled": False,
+            "reason": "grid_fit_failed",
+            "auth_removed_count": extra_stat["auth_removed"],
+            "cluster_removed_count": extra_stat["cluster_removed"],
+        }
 
     grid_by_id = {int(g.grid_id): g for g in grids}
     node_to_idx, idx_to_node = assign_points_to_grid_models(points, grids, cfg)
@@ -1657,6 +1751,14 @@ def refine_points_by_grid_nodes(
                 if not (small_gap_ok or large_gap_ok):
                     continue
 
+                # 补点前强制校验物理真实性，杜绝将过孔/空白/SMD 端头补成焊点
+                if cfg.enable_authenticity_filter:
+                    add_auth_ok, _, _ = evaluate_solder_ball_authenticity(
+                        gray_img, gx, gy, grid.radius_ref, img_p15=img_p15, img_p85=img_p85
+                    )
+                    if not add_auth_ok:
+                        continue
+
                 p_add = _make_added_point(gx, gy, grid.radius_ref, score, features)
                 p_add["GridId"] = int(gid)
                 p_add["GridRow"] = int(row)
@@ -1670,9 +1772,17 @@ def refine_points_by_grid_nodes(
                 added.append(p_add)
 
     final_points = kept + added
+    final_points, extra_rem, extra_stat = _apply_authenticity_and_cluster_filter(
+        image_bgr, final_points, cfg, gray=gray_img, img_p15=img_p15, img_p85=img_p85
+    )
+    if extra_rem:
+        removed.extend(extra_rem)
+        kept_ids = {id(p) for p in final_points}
+        added = [p for p in added if id(p) in kept_ids]
+
     meta: Dict[str, Any] = {
         "enabled": True,
-        "version": "v4_boundary_guard_solid_void",
+        "version": "v5_authenticity_and_cluster_guard",
         "grid_count": int(len(grids)),
         "pitch_x": round(float(np.median([g.pitch_x for g in grids])), 4),
         "pitch_y": round(float(np.median([g.pitch_y for g in grids])), 4),
@@ -1693,9 +1803,11 @@ def refine_points_by_grid_nodes(
         ],
         "assigned_count": int(len(idx_to_node)),
         "void_node_count": int(len(void_nodes)),
-        "kept_count": int(len(kept)),
+        "kept_count": int(len(final_points) - len(added)),
         "removed_count": int(len(removed)),
         "added_count": int(len(added)),
+        "auth_removed_count": int(extra_stat["auth_removed"]),
+        "cluster_removed_count": int(extra_stat["cluster_removed"]),
     }
     return final_points, removed, added, meta
 

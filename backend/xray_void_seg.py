@@ -78,9 +78,9 @@ NG_RATIO_THRESH = 25.0          # NG 判定阈值百分比
 # --- [D] 网格节点优化配置 ---
 GRID_REFINE_CFG = GridNodeRefineConfig(
     enable_multi_grid=True,
-    forbid_add_on_grid_boundary=False,
+    forbid_add_on_grid_boundary=True,
     forbid_add_boundary_margin=0,
-    disable_large_gap_add_on_boundary=False,
+    disable_large_gap_add_on_boundary=True,
     use_dark_blob_evidence=True,
     require_add_visual_evidence=True,
     add_require_blob=True,
@@ -106,6 +106,9 @@ GRID_REFINE_CFG = GridNodeRefineConfig(
     keep_uncertain_on_grid=True,
     remove_strong_via_on_grid=True,
     remove_blank_on_grid=True,
+    enable_authenticity_filter=True,
+    enable_bga_cluster_filter=True,
+    cluster_min_points=6,
 )
 
 import threading
