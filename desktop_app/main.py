@@ -127,6 +127,10 @@ def main():
     default_font = QFont("Microsoft YaHei", 9)
     app.setFont(default_font)
 
+    # 🌟 全局对话框中文化：让「确定 / 取消 / 是 / 否」等标准按钮显示中文
+    from desktop_app.ui.dialog_i18n import install_dialog_i18n
+    install_dialog_i18n(app)
+
     # 绑定应用级全局图标 (Windows 任务栏图标核心关键)
     from desktop_app.ui.splash_screen import get_app_icon_path
     icon_path = get_app_icon_path()

@@ -81,6 +81,7 @@ hidden_imports = [
     "desktop_app.core.image_converter",
     "desktop_app.ui",
     "desktop_app.ui.splash_screen",
+    "desktop_app.ui.dialog_i18n",
     "desktop_app.ui.main_window",
     "desktop_app.ui.frameless_resizer",
     "desktop_app.ui.panels.control_panel",
