@@ -4,7 +4,8 @@
 ---------------------------------------------------------------------------------------
 功能说明：
 1. 一键运行：无需任何参数即可直接将 data/imgs 中的全部待测图像按照客户端高保真矢量视口风格
-   （绿圈焊球 + 明黄空洞 + 警戒红短路框 + 胶囊标牌 + 工业 HUD 看板 + 标准图例）渲染并输出到文件夹；
+   （绿圈焊球 + 明黄空洞 + 警戒红短路框 + 工业 HUD 看板 + 标准图例）渲染并输出到文件夹；
+   默认只输出色框/色圈标注，不绘制缺陷文字标牌（缺陷密集时文字会互相覆盖），需要时加 --labels 开启；
 2. 自由配置：支持单图或指定目录、支持 all_outline (全轮廓) 与 defect_only (仅高亮缺陷) 双视口模式；
 3. 联动设置：自动加载 settings.json 中的工艺阈值配方，同时支持命令行灵活覆盖；
 4. 结构化报表：支持同步输出 batch_inspection_summary.json 质检摘要。
@@ -14,6 +15,7 @@
   python export_inspected_images.py -i data/imgs/bridge_1.jpg           # 单图检测并导出
   python export_inspected_images.py -i data/imgs -o my_output           # 指定输入与输出文件夹
   python export_inspected_images.py --view-mode defect_only             # 仅高亮缺陷模式
+  python export_inspected_images.py --labels                            # 额外绘制缺陷文字标牌（默认只出色框/色圈，避免文字覆盖）
   python export_inspected_images.py --ng-void 0.20 --undersize 0.15     # 自定义判定阈值
 """
 from __future__ import annotations
@@ -133,6 +135,19 @@ def parse_args():
         help="不绘制底部工业图例栏",
     )
     parser.add_argument(
+        "--labels",
+        dest="labels",
+        action="store_true",
+        help="绘制缺陷文字标牌 (胶囊标题)。默认关闭，仅保留色框/色圈标注，避免长文本相互覆盖遮挡焊点",
+    )
+    parser.add_argument(
+        "--no-labels",
+        dest="labels",
+        action="store_false",
+        help="不绘制缺陷文字标牌 (默认行为)",
+    )
+    parser.set_defaults(labels=False)
+    parser.add_argument(
         "--quality",
         type=int,
         default=95,
@@ -190,7 +205,7 @@ def main():
     print(f"⚙️  质检模式: {args.mode.upper()}  |  视口渲染: {args.view_mode}")
     print(f"🎯 判定基准: 空洞超标 > {args.ng_void * 100:.1f}%  |  虚焊少锡 > {args.undersize * 100:.1f}%")
     print(f"⚡ 运算加速: {status_text} (设备代码: {target_device})")
-    print(f"🎨 布局元素: {'包含顶部HUD' if not args.no_banner else '无HUD'} | {'包含底部图例' if not args.no_legend else '无图例'}")
+    print(f"🎨 布局元素: {'包含顶部HUD' if not args.no_banner else '无HUD'} | {'包含底部图例' if not args.no_legend else '无图例'} | {'含文字标牌' if args.labels else '仅色框/色圈标注(无文字)'}")
     print("=" * 76)
 
     # 5. 循环执行质检推理并渲染输出
@@ -251,6 +266,7 @@ def main():
                 view_mode=args.view_mode,
                 include_banner=not args.no_banner,
                 include_legend=not args.no_legend,
+                include_labels=args.labels,
                 image_quality=args.quality,
                 chip_label=fname,
             )

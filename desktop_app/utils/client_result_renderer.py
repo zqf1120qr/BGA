@@ -179,6 +179,7 @@ def render_client_style_inspection_image(
     view_mode: str = "all_outline",     # "all_outline" (默认) | "defect_only"
     include_banner: bool = True,       # 是否包含顶部客户端 HUD 状态看板
     include_legend: bool = True,       # 是否包含底部工业图例栏
+    include_labels: bool = True,       # 是否绘制缺陷文字标牌 (关闭后仅保留色框/色圈标注)
     image_quality: int = 95,           # JPEG 保存质量 (1-100)
     chip_label: Optional[str] = None,
 ) -> str:
@@ -193,6 +194,8 @@ def render_client_style_inspection_image(
         view_mode: 视图模式 ("all_outline" 全部焊球细绿圈 | "defect_only" 仅高亮缺陷)
         include_banner: 是否附加客户端风格顶部 HUD 看板
         include_legend: 是否附加底部工业图例指南
+        include_labels: 是否绘制缺陷文字标牌 (胶囊标题)。关闭后仅保留色框/色圈标注，
+                        适合小图或密集缺陷场景，避免长文本相互覆盖遮挡焊点
         image_quality: JPEG 输出质量
         chip_label: 芯片/工单名称 (默认使用输入图片文件名)
 
@@ -376,6 +379,9 @@ def render_client_style_inspection_image(
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(QRectF(rx, ry_offset, rw, rh))
 
+        if not include_labels:
+            continue
+
         pair_indices = b.get("ball_indices", [])
         if len(pair_indices) >= 2:
             p_sorted = sorted(pair_indices[:2])
@@ -423,6 +429,9 @@ def render_client_style_inspection_image(
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(QRectF(rx, ry_offset, rw, rh))
 
+        if not include_labels:
+            continue
+
         pair_indices = b.get("ball_indices", [])
         if len(pair_indices) >= 2:
             p_sorted = sorted(pair_indices[:2])
@@ -460,6 +469,9 @@ def render_client_style_inspection_image(
     # 步骤 D: 绘制焊球缺陷紧凑胶囊标牌 (复合缺陷合并 + 4 向避让)
     # --------------------------------------------------------------
     for rec in defect_records_to_label:
+        if not include_labels:
+            continue
+
         cx = rec.cx
         cy = rec.cy + banner_h
         r = rec.radius
