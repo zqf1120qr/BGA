@@ -60,6 +60,9 @@ class ImageCanvasView(QGraphicsView):
     sig_supplement_point = Signal(float, float) # 补检单点点击 (cx, cy)
     sig_supplement_roi = Signal(tuple)        # 补检框选区域 (x1, y1, x2, y2)
     sig_supplement_cancelled = Signal()       # ESC/右键退出补检模式
+    sig_batch_review_point = Signal(float, float, str)  # 批量排除模式单击 (cx, cy, 'PASS'|'IGNORED'|'RESTORE')
+    sig_batch_review_roi = Signal(tuple, str)           # 批量排除模式框选 ((x1, y1, x2, y2), 'PASS'|'IGNORED'|'RESTORE')
+    sig_batch_review_cancelled = Signal()               # ESC/右键退出批量排除模式
 
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -94,6 +97,11 @@ class ImageCanvasView(QGraphicsView):
         self._supp_drawing = False
         self._supp_start_scene = QPointF()
         self._supp_rect_item: Optional[QGraphicsRectItem] = None
+        self.batch_review_mode: Optional[str] = None
+        self._review_drawing = False
+        self._review_start_scene = QPointF()
+        self._review_rect_item: Optional[QGraphicsRectItem] = None
+        self._review_effective_mode: str = ""
         self.raw_image_width = 0
         self.raw_image_height = 0
 
@@ -110,6 +118,10 @@ class ImageCanvasView(QGraphicsView):
         self.solder_items.clear()
         self.bridge_items.clear()
         self.crop_item = None
+        self._supp_rect_item = None
+        self._supp_drawing = False
+        self._review_rect_item = None
+        self._review_drawing = False
         self.hover_hud.hide()
 
         if cv_img is None or cv_img.size == 0:
@@ -254,6 +266,12 @@ class ImageCanvasView(QGraphicsView):
         """进入 8 点自由拉伸交互裁剪模式"""
         if self.is_crop_mode or self.raw_image_width == 0:
             return
+        if self.is_supplement_mode:
+            self.set_supplement_mode(False)
+            self.sig_supplement_cancelled.emit()
+        if self.batch_review_mode:
+            self.set_batch_review_mode(None)
+            self.sig_batch_review_cancelled.emit()
         self.is_crop_mode = True
 
         # 默认裁剪框居中占图像 75% 区域
@@ -312,14 +330,34 @@ class ImageCanvasView(QGraphicsView):
 
     def set_supplement_mode(self, enabled: bool):
         """开启/关闭画布点选+框选智能补检模式"""
+        if enabled and self.batch_review_mode:
+            self.set_batch_review_mode(None)
         self.is_supplement_mode = bool(enabled)
         self._supp_drawing = False
         if self._supp_rect_item is not None:
-            self.scene.removeItem(self._supp_rect_item)
+            if self._supp_rect_item.scene() is self.scene:
+                self.scene.removeItem(self._supp_rect_item)
             self._supp_rect_item = None
         if self.is_supplement_mode:
             self.setCursor(Qt.CursorShape.CrossCursor)
-        else:
+        elif not self.batch_review_mode:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def set_batch_review_mode(self, mode: Optional[str]):
+        """开启/关闭画布框选/点选批量排除误检模式 ('PASS' | 'IGNORED' | None)"""
+        norm_mode = (mode or "").upper() or None
+        if norm_mode and self.is_supplement_mode:
+            self.set_supplement_mode(False)
+        self.batch_review_mode = norm_mode
+        self._review_drawing = False
+        self._review_effective_mode = ""
+        if self._review_rect_item is not None:
+            if self._review_rect_item.scene() is self.scene:
+                self.scene.removeItem(self._review_rect_item)
+            self._review_rect_item = None
+        if self.batch_review_mode:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        elif not self.is_supplement_mode:
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mousePressEvent(self, event):
@@ -333,7 +371,8 @@ class ImageCanvasView(QGraphicsView):
                 self._supp_drawing = True
                 self._supp_start_scene = scene_pt
                 if self._supp_rect_item is not None:
-                    self.scene.removeItem(self._supp_rect_item)
+                    if self._supp_rect_item.scene() is self.scene:
+                        self.scene.removeItem(self._supp_rect_item)
                 self._supp_rect_item = QGraphicsRectItem(QRectF(scene_pt, scene_pt))
                 pen = QPen(QColor(56, 189, 248), 1.8, Qt.PenStyle.DashLine)
                 pen.setCosmetic(True)
@@ -346,6 +385,38 @@ class ImageCanvasView(QGraphicsView):
             elif event.button() == Qt.MouseButton.RightButton:
                 self.set_supplement_mode(False)
                 self.sig_supplement_cancelled.emit()
+                event.accept()
+                return
+
+        # 0.5 批量框选排除误检/软件误检模式：左键点击或拖拽；按住 Shift 撤销恢复；右键退出
+        if self.batch_review_mode:
+            if event.button() == Qt.MouseButton.LeftButton:
+                scene_pt = self.mapToScene(pos)
+                self._review_drawing = True
+                self._review_start_scene = scene_pt
+                is_shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                self._review_effective_mode = "RESTORE" if is_shift else self.batch_review_mode
+                if self._review_rect_item is not None:
+                    if self._review_rect_item.scene() is self.scene:
+                        self.scene.removeItem(self._review_rect_item)
+                self._review_rect_item = QGraphicsRectItem(QRectF(scene_pt, scene_pt))
+                if self._review_effective_mode == "RESTORE":
+                    stroke, fill = QColor(245, 158, 11), QColor(245, 158, 11, 42)
+                elif self._review_effective_mode == "PASS":
+                    stroke, fill = QColor(16, 185, 129), QColor(16, 185, 129, 42)
+                else:
+                    stroke, fill = QColor(239, 68, 68), QColor(239, 68, 68, 42)
+                pen = QPen(stroke, 1.8, Qt.PenStyle.DashLine)
+                pen.setCosmetic(True)
+                self._review_rect_item.setPen(pen)
+                self._review_rect_item.setBrush(QBrush(fill))
+                self._review_rect_item.setZValue(90.0)
+                self.scene.addItem(self._review_rect_item)
+                event.accept()
+                return
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.set_batch_review_mode(None)
+                self.sig_batch_review_cancelled.emit()
                 event.accept()
                 return
 
@@ -380,6 +451,12 @@ class ImageCanvasView(QGraphicsView):
             self._supp_rect_item.setRect(rect)
             event.accept()
             return
+        if self.batch_review_mode and self._review_drawing and self._review_rect_item is not None:
+            cur_scene = self.mapToScene(event.position().toPoint())
+            rect = QRectF(self._review_start_scene, cur_scene).normalized()
+            self._review_rect_item.setRect(rect)
+            event.accept()
+            return
         if self._is_panning:
             pos = event.position().toPoint()
             delta = pos - self._pan_start_pos
@@ -397,12 +474,32 @@ class ImageCanvasView(QGraphicsView):
             cur_scene = self.mapToScene(event.position().toPoint())
             rect = QRectF(self._supp_start_scene, cur_scene).normalized()
             if self._supp_rect_item is not None:
-                self.scene.removeItem(self._supp_rect_item)
+                if self._supp_rect_item.scene() is self.scene:
+                    self.scene.removeItem(self._supp_rect_item)
                 self._supp_rect_item = None
             if rect.width() < 8.0 and rect.height() < 8.0:
                 self.sig_supplement_point.emit(float(cur_scene.x()), float(cur_scene.y()))
             else:
                 self.sig_supplement_roi.emit((float(rect.left()), float(rect.top()), float(rect.right()), float(rect.bottom())))
+            event.accept()
+            return
+        if self.batch_review_mode and self._review_drawing and event.button() == Qt.MouseButton.LeftButton:
+            self._review_drawing = False
+            cur_scene = self.mapToScene(event.position().toPoint())
+            rect = QRectF(self._review_start_scene, cur_scene).normalized()
+            eff_mode = self._review_effective_mode or self.batch_review_mode
+            self._review_effective_mode = ""
+            if self._review_rect_item is not None:
+                if self._review_rect_item.scene() is self.scene:
+                    self.scene.removeItem(self._review_rect_item)
+                self._review_rect_item = None
+            if rect.width() < 8.0 and rect.height() < 8.0:
+                self.sig_batch_review_point.emit(float(cur_scene.x()), float(cur_scene.y()), eff_mode)
+            else:
+                self.sig_batch_review_roi.emit(
+                    (float(rect.left()), float(rect.top()), float(rect.right()), float(rect.bottom())),
+                    eff_mode,
+                )
             event.accept()
             return
         if self._is_panning:
@@ -442,6 +539,11 @@ class ImageCanvasView(QGraphicsView):
             if self.is_supplement_mode:
                 self.set_supplement_mode(False)
                 self.sig_supplement_cancelled.emit()
+                event.accept()
+                return
+            if self.batch_review_mode:
+                self.set_batch_review_mode(None)
+                self.sig_batch_review_cancelled.emit()
                 event.accept()
                 return
             # Esc 键：一键恢复所有被手动点击隐藏/消隐的缺陷标注显示

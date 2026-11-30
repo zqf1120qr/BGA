@@ -450,6 +450,107 @@ class InspectionSession:
             self.bridge_defects[bridge_index]["is_reviewed_pass"] = is_cleared
             self.bridge_defects[bridge_index]["is_ignored"] = bool(is_cleared and is_ignored)
 
+    def batch_review_in_roi(
+        self,
+        roi_box: tuple,
+        mode: str = "IGNORED",
+        reason: str = "",
+    ) -> Dict[str, int]:
+        """
+        框选区域批量人工复核：
+        - mode == "IGNORED": 将框内所有未忽略焊点及桥连标记为软件误检（非焊点/干扰，统计与报告中隐藏）；
+        - mode == "PASS": 将框内所有有效不良焊点及桥连标记为排除误检（人工判合格，报告中保留显示）；
+        - mode == "RESTORE": 将框内所有已人工复核/已忽略的焊点及桥连恢复为 AI 原始判定。
+        返回实际变更的数量 {"balls": int, "bridges": int}。
+        """
+        x1, y1, x2, y2 = [float(v) for v in roi_box]
+        x1, x2 = min(x1, x2), max(x1, x2)
+        y1, y2 = min(y1, y2), max(y1, y2)
+        mode_u = (mode or "IGNORED").upper()
+
+        ball_cnt = 0
+        for rec in self.solder_records:
+            if not (x1 <= rec.cx <= x2 and y1 <= rec.cy <= y2):
+                continue
+            if mode_u == "IGNORED":
+                if not rec.is_ignored:
+                    self.apply_ball_review(rec.index, "IGNORED", reason)
+                    ball_cnt += 1
+            elif mode_u == "PASS":
+                if not rec.is_ignored and not rec.is_reviewed_pass and (rec.is_ng or getattr(rec, "has_active_bridge", False)):
+                    self.apply_ball_review(rec.index, "PASS", reason)
+                    ball_cnt += 1
+            elif mode_u == "RESTORE":
+                if rec.is_manually_reviewed or rec.is_bridge_cleared:
+                    self.apply_ball_review(rec.index, "RESTORE")
+                    ball_cnt += 1
+
+        bridge_cnt = 0
+        for b_idx, b in enumerate(self.bridge_defects):
+            bx, by, bw, bh = b.get("roi_box", (0, 0, 0, 0))
+            bcx = float(bx) + float(bw) * 0.5
+            bcy = float(by) + float(bh) * 0.5
+            if not (x1 <= bcx <= x2 and y1 <= bcy <= y2):
+                continue
+            if mode_u == "IGNORED":
+                if not b.get("is_ignored", False):
+                    self.manual_review_bridge(b_idx, True, is_ignored=True)
+                    bridge_cnt += 1
+            elif mode_u == "PASS":
+                if not b.get("is_ignored", False) and not b.get("is_reviewed_pass", False):
+                    self.manual_review_bridge(b_idx, True, is_ignored=False)
+                    bridge_cnt += 1
+            elif mode_u == "RESTORE":
+                if b.get("is_reviewed_pass", False) or b.get("is_ignored", False):
+                    self.manual_review_bridge(b_idx, False, is_ignored=False)
+                    bridge_cnt += 1
+
+        return {"balls": ball_cnt, "bridges": bridge_cnt}
+
+    def batch_review_at_point(
+        self,
+        cx: float,
+        cy: float,
+        mode: str = "IGNORED",
+        reason: str = "",
+    ) -> Dict[str, int]:
+        """在批量排除模式下支持单击快速标记/撤销单颗焊点或单个桥连框。"""
+        mode_u = (mode or "IGNORED").upper()
+        best_rec = None
+        best_dist = 1e9
+        for rec in self.solder_records:
+            if mode_u == "IGNORED" and rec.is_ignored:
+                continue
+            if mode_u == "PASS" and (rec.is_ignored or rec.is_reviewed_pass or not (rec.is_ng or getattr(rec, "has_active_bridge", False))):
+                continue
+            if mode_u == "RESTORE" and not (rec.is_manually_reviewed or rec.is_bridge_cleared):
+                continue
+            d = math.hypot(rec.cx - cx, rec.cy - cy)
+            hit_r = max(rec.radius * 1.25, 10.0)
+            if d <= hit_r and d < best_dist:
+                best_dist = d
+                best_rec = rec
+
+        if best_rec is not None:
+            self.apply_ball_review(best_rec.index, mode_u, reason)
+            return {"balls": 1, "bridges": 0}
+
+        for b_idx, b in enumerate(self.bridge_defects):
+            bx, by, bw, bh = b.get("roi_box", (0, 0, 0, 0))
+            if not (bx - 4 <= cx <= bx + bw + 4 and by - 4 <= cy <= by + bh + 4):
+                continue
+            if mode_u == "IGNORED" and not b.get("is_ignored", False):
+                self.manual_review_bridge(b_idx, True, is_ignored=True)
+                return {"balls": 0, "bridges": 1}
+            if mode_u == "PASS" and not b.get("is_ignored", False) and not b.get("is_reviewed_pass", False):
+                self.manual_review_bridge(b_idx, True, is_ignored=False)
+                return {"balls": 0, "bridges": 1}
+            if mode_u == "RESTORE" and (b.get("is_reviewed_pass", False) or b.get("is_ignored", False)):
+                self.manual_review_bridge(b_idx, False, is_ignored=False)
+                return {"balls": 0, "bridges": 1}
+
+        return {"balls": 0, "bridges": 0}
+
     def re_evaluate(self, ng_void_thresh: float, undersize_thresh: float):
         """纯内存毫秒重算（支持算法判废与人工局部按需复核双轨融合）"""
         # 1. 搜集所有未被排除误检的有效桥连所关联的焊球

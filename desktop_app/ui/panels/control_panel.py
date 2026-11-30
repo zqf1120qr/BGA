@@ -39,6 +39,7 @@ class ControlActionPanel(QFrame):
     sig_cancel_crop = Signal()             # 取消裁剪
     sig_reset_image = Signal()             # 重置回原始图像
     sig_supplement_toggled = Signal(bool)  # 进入/退出画布点选+框选补检模式
+    sig_batch_review_toggled = Signal(str) # 进入/退出画布框选排除模式 ('PASS' | 'IGNORED' | '')
     sig_start_inspection = Signal()        # 开始质检任务
     sig_stop_inspection = Signal()         # 停止质检任务
     sig_export_pdf = Signal()              # 导出 PDF 报告
@@ -201,6 +202,34 @@ class ControlActionPanel(QFrame):
         self.btn_supplement.toggled.connect(self._on_supplement_toggled)
         card_image_layout.addWidget(self.btn_supplement)
 
+        # 一键框选批量排除误检 / 软件误检控制栏
+        btn_row_review = QHBoxLayout()
+        btn_row_review.setSpacing(6)
+
+        self.btn_batch_pass = QPushButton("框选排除误检")
+        self.btn_batch_pass.setCheckable(True)
+        self.btn_batch_pass.setMinimumHeight(30)
+        self.btn_batch_pass.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_batch_pass.setToolTip(
+            "开启后：拉框或单击将区域内不良焊点/桥连标记为【排除误检(合格)】（报告保留显示）；\n"
+            "按住 Shift 拉框/单击可一键撤销恢复（右键 / ESC 退出）"
+        )
+        self.btn_batch_pass.toggled.connect(lambda checked: self._on_batch_review_btn_toggled("PASS", checked))
+
+        self.btn_batch_ignore = QPushButton("框选软件误检")
+        self.btn_batch_ignore.setCheckable(True)
+        self.btn_batch_ignore.setMinimumHeight(30)
+        self.btn_batch_ignore.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_batch_ignore.setToolTip(
+            "开启后：拉框或单击将区域内过孔/干扰误检标为【软件误检(隐藏)】（统计与报告中移除）；\n"
+            "按住 Shift 拉框/单击可一键撤销恢复（右键 / ESC 退出）"
+        )
+        self.btn_batch_ignore.toggled.connect(lambda checked: self._on_batch_review_btn_toggled("IGNORED", checked))
+
+        btn_row_review.addWidget(self.btn_batch_pass)
+        btn_row_review.addWidget(self.btn_batch_ignore)
+        card_image_layout.addLayout(btn_row_review)
+
         main_layout.addWidget(self.card_image)
 
         # ==========================================================
@@ -284,6 +313,9 @@ class ControlActionPanel(QFrame):
         self.btn_open_proj.setEnabled(not running)
         self.btn_save_proj.setEnabled(not running)
         self.btn_crop.setEnabled(not running)
+        self.btn_supplement.setEnabled(not running)
+        self.btn_batch_pass.setEnabled(not running)
+        self.btn_batch_ignore.setEnabled(not running)
 
     def set_dirty_state(self, dirty: bool):
         """设置算法模型参数变更后的待重新检测状态 (脏状态反馈)"""
@@ -362,8 +394,17 @@ class ControlActionPanel(QFrame):
         self.sig_enter_crop.emit()
 
     def _on_supplement_toggled(self, checked: bool):
+        if checked:
+            self.set_batch_review_active("", emit_signal=False)
         self.set_supplement_active(checked, emit_signal=False)
         self.sig_supplement_toggled.emit(checked)
+
+    def _on_batch_review_btn_toggled(self, mode: str, checked: bool):
+        target_mode = mode if checked else ""
+        if target_mode:
+            self.set_supplement_active(False, emit_signal=False)
+        self.set_batch_review_active(target_mode, emit_signal=False)
+        self.sig_batch_review_toggled.emit(target_mode)
 
     def set_supplement_active(self, active: bool, emit_signal: bool = False):
         """同步补检按钮的视觉与选中状态"""
@@ -389,3 +430,55 @@ class ControlActionPanel(QFrame):
             self.btn_supplement.setStyleSheet("")
         if not emit_signal:
             self.btn_supplement.blockSignals(False)
+
+    def set_batch_review_active(self, mode: str, emit_signal: bool = False):
+        """同步【框选排除误检】与【框选软件误检】按钮的视觉与互斥状态"""
+        mode_u = (mode or "").upper()
+        is_pass = (mode_u == "PASS")
+        is_ignored = (mode_u == "IGNORED")
+
+        if not emit_signal:
+            self.btn_batch_pass.blockSignals(True)
+            self.btn_batch_ignore.blockSignals(True)
+
+        self.btn_batch_pass.setChecked(is_pass)
+        if is_pass:
+            self.btn_batch_pass.setText("退出排除误检")
+            self.btn_batch_pass.setStyleSheet("""
+                QPushButton {
+                    background-color: #047857;
+                    border: 1px solid #10b981;
+                    color: #ffffff;
+                    font-weight: bold;
+                    border-radius: 6px;
+                }
+                QPushButton:hover {
+                    background-color: #059669;
+                }
+            """)
+        else:
+            self.btn_batch_pass.setText("框选排除误检")
+            self.btn_batch_pass.setStyleSheet("")
+
+        self.btn_batch_ignore.setChecked(is_ignored)
+        if is_ignored:
+            self.btn_batch_ignore.setText("退出软件误检")
+            self.btn_batch_ignore.setStyleSheet("""
+                QPushButton {
+                    background-color: #b91c1c;
+                    border: 1px solid #f87171;
+                    color: #ffffff;
+                    font-weight: bold;
+                    border-radius: 6px;
+                }
+                QPushButton:hover {
+                    background-color: #dc2626;
+                }
+            """)
+        else:
+            self.btn_batch_ignore.setText("框选软件误检")
+            self.btn_batch_ignore.setStyleSheet("")
+
+        if not emit_signal:
+            self.btn_batch_pass.blockSignals(False)
+            self.btn_batch_ignore.blockSignals(False)

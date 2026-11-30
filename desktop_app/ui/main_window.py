@@ -1077,6 +1077,7 @@ class MainWindow(QMainWindow):
         self.panel_control.sig_cancel_crop.connect(self.canvas.cancel_crop)
         self.panel_control.sig_reset_image.connect(self._reset_to_original_image)
         self.panel_control.sig_supplement_toggled.connect(self._handle_supplement_toggled)
+        self.panel_control.sig_batch_review_toggled.connect(self._handle_batch_review_toggled)
         self.panel_control.sig_start_inspection.connect(self.start_inspection)
         self.panel_control.sig_stop_inspection.connect(self.stop_inspection)
         self.panel_control.sig_export_pdf.connect(self.export_pdf)
@@ -1108,6 +1109,9 @@ class MainWindow(QMainWindow):
         self.canvas.sig_supplement_point.connect(self._handle_supplement_point)
         self.canvas.sig_supplement_roi.connect(self._handle_supplement_roi)
         self.canvas.sig_supplement_cancelled.connect(lambda: self.panel_control.set_supplement_active(False))
+        self.canvas.sig_batch_review_point.connect(self._handle_batch_review_point)
+        self.canvas.sig_batch_review_roi.connect(self._handle_batch_review_roi)
+        self.canvas.sig_batch_review_cancelled.connect(self._handle_batch_review_cancelled)
 
 
     def _on_hardware_updated(self, text: str, color: str):
@@ -2125,11 +2129,84 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "请先加载待检 X 射线图像后再进入补检模式")
             self.panel_control.set_supplement_active(False)
             return
+        if enabled:
+            self.panel_control.set_batch_review_active("", emit_signal=False)
         self.canvas.set_supplement_mode(enabled)
         if enabled:
             self.lbl_status_msg.setText("补检模式已开启：左键单击补检单颗焊球，或拉框批量补检区域（右键 / ESC 退出）")
         else:
             self.lbl_status_msg.setText("已退出补检模式")
+
+    # ==============================================================
+    # ============= 🌟 [一键框选批量排除误检 / 软件误检] ==============
+    # ==============================================================
+    def _handle_batch_review_toggled(self, mode: str):
+        mode_u = (mode or "").upper()
+        if mode_u:
+            if self.active_cv_mat is None or (not self.session.solder_records and not self.session.bridge_defects):
+                QMessageBox.information(self, "提示", "请先加载图像并完成质检后，再进行框选排除操作")
+                self.panel_control.set_batch_review_active("", emit_signal=False)
+                self.canvas.set_batch_review_mode(None)
+                return
+            self.panel_control.set_supplement_active(False, emit_signal=False)
+            self.canvas.set_batch_review_mode(mode_u)
+            if mode_u == "PASS":
+                self.lbl_status_msg.setText(
+                    "【框选排除误检(合格)】已开启：左键拉框或单击将区域内不良焊点/桥连标为合格（按住 Shift 框选撤销恢复，右键/ESC退出）"
+                )
+            else:
+                self.lbl_status_msg.setText(
+                    "【框选软件误检(隐藏)】已开启：左键拉框或单击将区域内过孔/干扰标为软件误检并在报告中隐藏（按住 Shift 框选撤销恢复，右键/ESC退出）"
+                )
+        else:
+            self.canvas.set_batch_review_mode(None)
+            self.lbl_status_msg.setText("已退出框选排除模式")
+
+    def _handle_batch_review_cancelled(self):
+        self.panel_control.set_batch_review_active("", emit_signal=False)
+        self.lbl_status_msg.setText("已退出框选排除模式")
+
+    def _apply_batch_review_counts(self, counts: dict, mode: str, source_desc: str):
+        balls = int(counts.get("balls", 0))
+        bridges = int(counts.get("bridges", 0))
+        total_changed = balls + bridges
+        mode_u = (mode or "").upper()
+        if total_changed == 0:
+            if mode_u == "PASS":
+                self.lbl_status_msg.setText(f"{source_desc}：选区内未命中可排除的不良焊点或桥连")
+            elif mode_u == "RESTORE":
+                self.lbl_status_msg.setText(f"{source_desc}：选区内未命中可恢复的人工复核项")
+            else:
+                self.lbl_status_msg.setText(f"{source_desc}：选区内未命中可标记为软件误检的目标")
+            return
+
+        self.session.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
+        parts = []
+        if balls > 0:
+            parts.append(f"{balls} 颗焊点")
+        if bridges > 0:
+            parts.append(f"{bridges} 处桥连")
+        target_str = "、".join(parts)
+
+        if mode_u == "IGNORED":
+            action_desc = f"{source_desc}：已将 {target_str} 标记为软件误检（报告隐藏）"
+        elif mode_u == "PASS":
+            action_desc = f"{source_desc}：已将 {target_str} 排除误检（标记合格）"
+        else:
+            action_desc = f"{source_desc}：已撤销复核，恢复 {target_str} 为 AI 判定"
+        self._sync_review_ui_and_cache(action_desc)
+
+    def _handle_batch_review_roi(self, roi_box: tuple, mode: str):
+        if not self.session.solder_records and not self.session.bridge_defects:
+            return
+        counts = self.session.batch_review_in_roi(roi_box, mode=mode)
+        self._apply_batch_review_counts(counts, mode, "框选批量复核")
+
+    def _handle_batch_review_point(self, cx: float, cy: float, mode: str):
+        if not self.session.solder_records and not self.session.bridge_defects:
+            return
+        counts = self.session.batch_review_at_point(cx, cy, mode=mode)
+        self._apply_batch_review_counts(counts, mode, "单点快速复核")
 
     def _apply_supplement_results(self, pred_results: list, source_desc: str):
         if not pred_results:
