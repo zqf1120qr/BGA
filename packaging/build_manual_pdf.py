@@ -270,8 +270,8 @@ def _build_ui_layout_diagram(avail_w: float, reg_font: str, bold_font: str) -> T
         '• 单图 / 批量目录 / 追加图像<br/>'
         '• 打开 / 保存 .bga 质检工程<br/>'
         '• 产品名称 · ROI 裁剪 · 智能补检<br/>'
-        '• 检测维度与三项阈值步进调谐<br/>'
-        '• 配方管理 · 执行质检 · 导出报表',
+        '• 框选排除误检 / 框选软件误检<br/>'
+        '• 检测维度与阈值 · 配方 · 导出',
         s_panel_item,
     )
     center_panel = Paragraph(
@@ -279,8 +279,8 @@ def _build_ui_layout_diagram(avail_w: float, reg_font: str, bold_font: str) -> T
         '• 矢量抗锯齿高清渲染画布<br/>'
         '• 滚轮焦点缩放 / 拖拽无级漫游<br/>'
         '• 悬停微探针 (面积/空洞率/位号)<br/>'
-        '• 点选/框选补检 · 单击消隐标注<br/>'
-        '• Space 透视原图 · 右键/R 复核',
+        '• 单击双向定位 · 双击/Alt+点消隐<br/>'
+        '• 补检/框选复核 · Space透视 · 右键/R',
         s_panel_item,
     )
     right_panel = Paragraph(
@@ -288,7 +288,7 @@ def _build_ui_layout_diagram(avail_w: float, reg_font: str, bold_font: str) -> T
         '• 整板 PASS / PASS(复核) / NG 卡<br/>'
         '• 焊球总数与多维缺陷统计网格<br/>'
         '• 全部 / 不良 / 已排除 过滤标签<br/>'
-        '• 按 JEDEC 位号排序的明细表<br/>'
+        '• 按 JEDEC 位号排序 (失焦高亮)<br/>'
         '• 面积(px²)显示 · 一键误检/忽略',
         s_panel_item,
     )
@@ -567,8 +567,8 @@ def build_manual_pdf(
     )
     story.append(Paragraph(
         "说明：本手册面向生产现场操作员（OP）、品保工程师（QE）及 IT 运维部署人员编写，"
-        "全面覆盖独立离线发行包（X-Ray_AI_Inspector）的安装部署、日常作业 SOP、参数配方、"
-        "智能补检与双轨人工复核、.bga 工程归档与返修增量复测、合规报表版本管控、模型热替换及出厂静默自检验收规范。",
+        "全面覆盖独立离线发行包（X-Ray_AI_Inspector）的安装部署、日常作业 SOP、画布与明细表双向定位、参数配方、"
+        "智能补检与一键框选双轨复核、.bga 工程归档与返修增量复测、合规报表版本管控、模型热替换及出厂静默自检验收规范。",
         cover_note_style,
     ))
     story.append(PageBreak())
