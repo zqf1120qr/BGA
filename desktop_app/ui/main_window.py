@@ -882,9 +882,9 @@ class MainWindow(QMainWindow):
         self.btn_restore_visible.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_restore_visible.setToolTip(
             "【一键恢复所有标注显示】\n"
-            "• 功能: 恢复所有因鼠标单击而被临时隐藏/消隐的焊点与桥连缺陷标注\n"
+            "• 功能: 恢复所有被临时隐藏/消隐的焊点与桥连缺陷标注\n"
             "• 快捷键: 键盘按 Esc 键亦可随时一键恢复全部显示\n"
-            "• 说明: 单击缺陷可单独隐藏以透视底图原貌，点击此按钮可全部复原"
+            "• 说明: 双击焊球或 Alt+单击 可单独隐藏标注以透视底图，点击此按钮可全部复原"
         )
         self.btn_restore_visible.clicked.connect(self._handle_restore_annotations)
         layout.addWidget(self.btn_restore_visible)
@@ -892,7 +892,7 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
         # 视口快捷操作指南 (精炼提示 + 悬停完整手势浮窗，彻底消除右侧边界截断)
-        self.lbl_hint = QLabel("提示: 滚轮缩放 | 拖拽平移 | 空格对比原图 | Esc恢复隐藏标注")
+        self.lbl_hint = QLabel("提示: 单击焊球定位明细 | 双击/Alt+点隐藏标注 | 空格对比原图 | Esc恢复")
         self.lbl_hint.setStyleSheet("font-size: 11px; color: #38bdf8; font-weight: 500; padding-right: 6px;")
         self.lbl_hint.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lbl_hint.setToolTip(
@@ -900,7 +900,8 @@ class MainWindow(QMainWindow):
             "• 鼠标滚轮 / 顶栏按钮: 缩放画面 (支持 0.1x ~ 10.0x)\n"
             "• 鼠标左键 / 右键按住拖拽: 自由平移画布\n"
             "• 空格键 (按住/松开): 极速闪现对比 X 光纯净原图\n"
-            "• 鼠标单击任意焊球/桥连: 独立切换该标注隐藏/显示\n"
+            "• 鼠标左键单击任意焊球: 高亮显示定位准星并同步跳转右侧明细表对应行\n"
+            "• 双击焊球 / Alt+左键单击: 独立切换该焊点标注隐藏/显示\n"
             "• 顶栏【恢复显示标注】或按 Esc 键: 一键恢复所有被隐藏的标注\n"
             "• 选中缺陷焊点按 R 键: 极速排除误检或恢复"
         )

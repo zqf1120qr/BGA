@@ -226,6 +226,8 @@ class ImageCanvasView(QGraphicsView):
         target_item = None
         for item in self.solder_items:
             if item.record.index == ball_index:
+                if zoom_to and getattr(item.record, "is_user_hidden", False):
+                    item.record.is_user_hidden = False
                 item.set_selected_highlight(True)
                 target_item = item
             else:

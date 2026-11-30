@@ -290,14 +290,30 @@ class SolderBallGraphicsItem(QGraphicsItem):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            # 单击切换消隐
-            self.record.is_user_hidden = not self.record.is_user_hidden
-            self.update()
+            # 按住 Alt + 左键单击：独立切换该焊点标注的隐藏/显示以透视底图
+            if bool(event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                self.record.is_user_hidden = not self.record.is_user_hidden
+                self.update()
+                event.accept()
+                return
+            # 普通左键单击：选中高亮该焊点并双向定位到右侧明细表对应行
+            if getattr(self.record, "is_user_hidden", False):
+                self.record.is_user_hidden = False
+                self.update()
             if self.on_clicked:
                 self.on_clicked(self.record.index)
             event.accept()
         else:
             super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            # 左键双击焊点：独立切换隐藏/显示该焊点标注以透视底图原貌
+            self.record.is_user_hidden = not self.record.is_user_hidden
+            self.update()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
 
     def hoverEnterEvent(self, event):
         self.is_hovered = True

@@ -113,11 +113,16 @@ class DefectTablePanel(QFrame):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._handle_context_menu)
 
-        # 强化选中行高亮与视口准星保持严格一致，文字为高对比纯白
+        # 强化选中行高亮与视口准星保持严格一致，即使表格失去焦点（点击画布时）仍保持醒目高对比
         self.table.setStyleSheet(f"""
             QTableWidget {{
                 selection-background-color: {DefectColors.FOCUS_TABLE_BG_HEX};
                 selection-color: #ffffff;
+            }}
+            QTableWidget::item:selected,
+            QTableWidget::item:selected:!active {{
+                background-color: {DefectColors.FOCUS_TABLE_BG_HEX};
+                color: #ffffff;
             }}
         """)
 
@@ -453,17 +458,34 @@ class DefectTablePanel(QFrame):
 
 
     def select_ball(self, ball_index: int):
-        """外部视口点击焊球时，表格自动滚动到对应行并高亮；若 ball_index < 0 则清除选中"""
+        """外部视口点击焊球时，表格自动滚动到对应行并高亮；若在当前过滤视图中未找到则自动切回全部视图"""
         self.current_selected_ball_index = ball_index
         if ball_index < 0:
             self.table.clearSelection()
             return
-        for row in range(self.table.rowCount()):
+
+        def _find_row(target_idx: int) -> int:
+            for r_i in range(self.table.rowCount()):
+                it = self.table.item(r_i, 0)
+                if it and it.data(Qt.ItemDataRole.UserRole) == target_idx:
+                    return r_i
+            return -1
+
+        row = _find_row(ball_index)
+        # 若当前停留在「当前不良」或「已排除误检」过滤标签导致找不到该焊球，自动切回「全部焊球」定位
+        if row < 0 and self.filter_mode != "all":
+            if any(rec.index == ball_index for rec in self.records):
+                self.set_filter("all")
+                row = _find_row(ball_index)
+
+        if row >= 0:
             item = self.table.item(row, 0)
-            if item and item.data(Qt.ItemDataRole.UserRole) == ball_index:
-                self.table.selectRow(row)
+            self.table.setCurrentCell(row, 0)
+            self.table.selectRow(row)
+            if item is not None:
                 self.table.scrollToItem(item, QTableWidget.ScrollHint.PositionAtCenter)
-                break
+        else:
+            self.table.clearSelection()
 
     def _handle_clicked(self, row: int, col: int):
         item = self.table.item(row, 0)
