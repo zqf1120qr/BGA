@@ -577,18 +577,20 @@ class InspectionSession:
         if not pred_results:
             return []
 
-        existing_pts = [(r.cx, r.cy, r.radius) for r in self.solder_records]
-        med_r = float(np.median([r.radius for r in self.solder_records])) if self.solder_records else 15.0
+        # 仅与未忽略的有效焊球做重叠检测，避免已忽略的误检过孔阻挡紧邻真焊球的补检合并
+        valid_recs = [r for r in self.solder_records if not getattr(r, "is_ignored", False)]
+        existing_pts = [(r.cx, r.cy, r.radius) for r in valid_recs]
+        med_r = float(np.median([r.radius for r in valid_recs])) if valid_recs else 15.0
 
         # 确定基准面积用于计算补检焊球的缺锡缩减率
         ref_area = float(reference_area or 0.0)
         if ref_area <= 0.0 and self.raw_pipeline_result:
             ref_area = float((self.raw_pipeline_result.get("insufficient_stats") or {}).get("reference_area") or 0.0)
-        if ref_area <= 0.0 and self.solder_records:
+        if ref_area <= 0.0 and valid_recs:
             from backend.xray_insufficient_detect import compute_reference_area
             raw_a = np.array([
                 float(r.solder_area_px) if getattr(r, "solder_area_px", 0) and r.solder_area_px > 0 else r.area
-                for r in self.solder_records if not r.is_ignored
+                for r in valid_recs
             ], dtype=np.float64)
             ref_area = compute_reference_area(raw_a, "trimmed_mean")
 
@@ -597,7 +599,8 @@ class InspectionSession:
             sc = item.get("solder_circle", {})
             cx, cy = float(sc.get("center", (0.0, 0.0))[0]), float(sc.get("center", (0.0, 0.0))[1])
             rad = float(sc.get("radius", med_r))
-            if any(math.hypot(cx - ex, cy - ey) < max(6.0, min(rad, er) * 0.9) for ex, ey, er in existing_pts):
+            # 防与现有有效焊球交叉重叠（d < 0.82 * (r1 + r2) 视为重叠，但不阻挡相邻真焊球）
+            if any(math.hypot(cx - ex, cy - ey) < max(6.0, (rad + er) * 0.82) for ex, ey, er in existing_pts):
                 continue
 
             new_idx = len(self.solder_records) + 1

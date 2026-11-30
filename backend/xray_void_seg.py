@@ -19,6 +19,10 @@ try:
         GridNodeRefineConfig,
         apply_grid_node_refine_to_result_item
     )
+    from utils.tool_kit import (
+        compute_image_intensity_bounds,
+        evaluate_solder_ball_authenticity,
+    )
 except ImportError:
     print("[WARNING] 未找到 detector 模块，请确保项目结构正确或其在系统路径下。")
 
@@ -1165,118 +1169,67 @@ def _is_valid_solder_candidate(
     fit_score: float,
     nominal_r: float,
     ref_solder_gray: Optional[float] = None,
+    img_p15: Optional[float] = None,
+    img_p85: Optional[float] = None,
 ) -> bool:
     """
-    严格校验候选圆是否为真实 BGA 焊球（剔除空白背景、空心过孔、斜向小过孔与边缘残影）。
+    严格校验补检候选圆是否为真实 BGA 焊球（精准剔除空白背景、正拍白心过孔、斜拍 8 字/咖啡豆过孔与 SMD 半暗端头，
+    同时兼容紧邻过孔/背面走线叠加/大空洞的真实焊球）。
     """
     h_img, w_img = gray.shape[:2]
-    if fit_score < 0.25 or fr < max(4.0, nominal_r * 0.55) or fr > nominal_r * 1.65:
+    if fit_score < 0.22 or fr < max(4.0, nominal_r * 0.52) or fr > nominal_r * 1.65:
         return False
 
-    pad = int(math.ceil(fr * 1.75)) + 2
-    x1 = max(0, int(round(fx - pad)))
-    y1 = max(0, int(round(fy - pad)))
-    x2 = min(w_img, int(round(fx + pad)))
-    y2 = min(h_img, int(round(fy + pad)))
-    if x2 - x1 < 8 or y2 - y1 < 8:
+    # 1. 统一接入 X-ray 实心焊球物理真实性评估器（精准拦截白心过孔、斜拍 8 字过孔、SMD 端头与空白区）
+    auth_ok, _, metrics = evaluate_solder_ball_authenticity(
+        gray=gray,
+        cx=fx,
+        cy=fy,
+        r=fr,
+        img_p15=img_p15,
+        img_p85=img_p85,
+    )
+    if not auth_ok:
         return False
 
-    patch = gray[y1:y2, x1:x2]
-    lx, ly = fx - x1, fy - y1
-    yy, xx = np.ogrid[:patch.shape[0], :patch.shape[1]]
-    dist2 = (xx - lx) ** 2 + (yy - ly) ** 2
+    # 2. 结合整板已有真焊球灰度先验进行一致性兜底校验（防止局部对比度略高的浅灰过孔混入）
+    core58_med = float(metrics.get("core58_med", 255.0))
+    core58_std = float(metrics.get("core58_std", 0.0))
+    contrast_p75 = float(metrics.get("contrast_p75", 0.0))
+    bright_pen = float(metrics.get("bright_pen", 0.0))
 
-    in_ball = patch[dist2 <= (fr * 0.80) ** 2]
-    in_ring = patch[(dist2 >= (fr * 1.15) ** 2) & (dist2 <= (fr * 1.70) ** 2)]
-    if in_ball.size < 9 or in_ring.size < 9:
-        return False
-
-    b_med = float(np.median(in_ball))
-    # 使用外环 75 分位作为背景基准，避免紧邻其他焊球或桥连时拉低外环亮度
-    r_bg = float(np.percentile(in_ring, 75))
-    contrast = r_bg - b_med
-    if contrast < 22.0:
+    if contrast_p75 < 16.0:
         return False
 
     if ref_solder_gray is not None and ref_solder_gray > 0:
-        if b_med > min(210.0, ref_solder_gray + 55.0):
+        # 补检目标明显比同板真焊球更浅（> +48 灰度），直接拒绝
+        if core58_med > min(205.0, ref_solder_gray + 48.0):
             return False
-    elif b_med > 200.0:
-        return False
-
-    # 1. 过孔中心亮斑 / 空心环校验
-    in_center = patch[dist2 <= (fr * 0.35) ** 2]
-    in_mid = patch[(dist2 > (fr * 0.35) ** 2) & (dist2 <= (fr * 0.78) ** 2)]
-    if in_center.size >= 4 and in_mid.size >= 8:
-        center_mean = float(np.mean(in_center))
-        mid_mean = float(np.mean(in_mid))
-        # 空心过孔：中心明显比周围暗壁亮
-        if center_mean - mid_mean > 12.0:
+        # 比同板真焊球明显偏浅（> +26 灰度）且内部偏杂乱/有亮斑穿透（典型斜拍过孔）
+        if core58_med > (ref_solder_gray + 26.0) and (core58_std >= 15.0 or bright_pen >= 0.42):
             return False
-        bright_th = min(b_med + 35.0, (b_med + r_bg) * 0.52)
-        if float(np.mean(in_ball > bright_th)) > 0.28:
-            return False
-
-    # 2. 圆内暗区填充率与斜椭圆长宽比校验（排除斜椭圆过孔与空白边缘残影）
-    th = (b_med + r_bg) * 0.50
-    dark_in_circle = float(np.mean(in_ball < th))
-    if dark_in_circle < 0.55:
+    elif core58_med > 195.0:
         return False
-
-    # 在 1.25*fr 范围内分析暗连通域几何形状
-    mask_dark = ((patch < th) & (dist2 <= (fr * 1.25) ** 2)).astype(np.uint8)
-    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask_dark, connectivity=8)
-    if num_lbl <= 1:
-        return False
-    # 取中心点所属或面积最大的暗连通域
-    cy_i = min(patch.shape[0] - 1, max(0, int(round(ly))))
-    cx_i = min(patch.shape[1] - 1, max(0, int(round(lx))))
-    c_lbl = int(labels[cy_i, cx_i])
-    if c_lbl == 0:
-        areas = stats[1:, cv2.CC_STAT_AREA]
-        c_lbl = int(np.argmax(areas)) + 1
-    comp_area = float(stats[c_lbl, cv2.CC_STAT_AREA])
-    if comp_area < 0.45 * math.pi * (nominal_r ** 2):
-        return False
-
-    comp_mask = (labels == c_lbl).astype(np.uint8)
-    contours, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if contours:
-        cnt = max(contours, key=cv2.contourArea)
-        if len(cnt) >= 5:
-            (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
-            s_min, s_max = min(rw, rh), max(rw, rh)
-            if s_min > 1.0 and (s_max / s_min) > 1.50:
-                return False
-
-    # 3. 结合 grid_node_refiner 综合特征打分（拦截强过孔得分）
-    try:
-        ft = extract_node_features(image_bgr, fx, fy, fr)
-        sc = score_node(ft)
-        if float(sc.get("via_score", 0.0)) > float(sc.get("solder_score", 0.0)) + 0.1:
-            return False
-    except Exception:
-        pass
 
     return True
 
 
-def detect_single_solder_at_point(
+def _detect_single_solder_prepared(
     image_bgr: np.ndarray,
+    gray: np.ndarray,
+    gx_full: np.ndarray,
+    gy_full: np.ndarray,
+    w_img: int,
+    h_img: int,
+    img_p15: float,
+    img_p85: float,
     cx: float,
     cy: float,
     nominal_radius: float = 15.0,
     min_void_area: float = MIN_VOID_AREA,
     ref_solder_gray: Optional[float] = None,
 ) -> Optional[PredictionResult]:
-    """
-    单点智能补检：以用户点击位置 (cx, cy) 和整板参考半径为先验，
-    执行局部径向梯度边缘精修、严格焊球真实性校验（防空白/防过孔）与气泡分割。
-    若该位置不是有效焊球，返回 None。
-    """
-    if image_bgr is None or image_bgr.size == 0:
-        return None
-    gray, gx_full, gy_full, w_img, h_img = _prepare_gray_and_grad(image_bgr)
+    """复用了灰度图、Sobel 梯度与整图亮度分位数的单点补检内部实现。"""
     r_ref = max(float(SOLDER_MIN_RADIUS), float(nominal_radius or 15.0))
 
     r_core = max(2, int(r_ref * 0.7))
@@ -1315,6 +1268,8 @@ def detect_single_solder_at_point(
         fit_score=float(geom.get("score", 0.0)),
         nominal_r=r_ref,
         ref_solder_gray=ref_solder_gray,
+        img_p15=img_p15,
+        img_p85=img_p85,
     ):
         return None
 
@@ -1332,6 +1287,40 @@ def detect_single_solder_at_point(
     )
 
 
+def detect_single_solder_at_point(
+    image_bgr: np.ndarray,
+    cx: float,
+    cy: float,
+    nominal_radius: float = 15.0,
+    min_void_area: float = MIN_VOID_AREA,
+    ref_solder_gray: Optional[float] = None,
+) -> Optional[PredictionResult]:
+    """
+    单点智能补检：以用户点击位置 (cx, cy) 和整板参考半径为先验，
+    执行局部径向梯度边缘精修、严格焊球真实性校验（防空白/防过孔）与气泡分割。
+    若该位置不是有效焊球，返回 None。
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return None
+    gray, gx_full, gy_full, w_img, h_img = _prepare_gray_and_grad(image_bgr)
+    _, img_p15, img_p85 = compute_image_intensity_bounds(gray)
+    return _detect_single_solder_prepared(
+        image_bgr=image_bgr,
+        gray=gray,
+        gx_full=gx_full,
+        gy_full=gy_full,
+        w_img=w_img,
+        h_img=h_img,
+        img_p15=img_p15,
+        img_p85=img_p85,
+        cx=cx,
+        cy=cy,
+        nominal_radius=nominal_radius,
+        min_void_area=min_void_area,
+        ref_solder_gray=ref_solder_gray,
+    )
+
+
 def detect_solders_in_roi(
     image_bgr: np.ndarray,
     roi_box: tuple,
@@ -1341,12 +1330,13 @@ def detect_solders_in_roi(
     ref_solder_gray: Optional[float] = None,
 ) -> List[PredictionResult]:
     """
-    框选区域智能补检：在指定 ROI 内自动定位漏检暗圆焊点（跳过已有焊点），
-    并逐一执行径向梯度精修与气泡分割。
+    框选区域智能补检：在指定 ROI 内自动定位漏检暗圆焊点（跳过已有有效焊点），
+    并逐一执行径向梯度精修、实心焊球物理真实性校验、非交叉防重与气泡分割。
     """
     if image_bgr is None or image_bgr.size == 0:
         return []
     gray, gx_full, gy_full, w_img, h_img = _prepare_gray_and_grad(image_bgr)
+    _, img_p15, img_p85 = compute_image_intensity_bounds(gray)
     x1, y1, x2, y2 = [int(round(v)) for v in roi_box]
     x1, y1 = max(0, min(x1, x2)), max(0, min(y1, y2))
     x2, y2 = min(w_img, max(x1 + 1, x2)), min(h_img, max(y1 + 1, y2))
@@ -1354,64 +1344,90 @@ def detect_solders_in_roi(
         return []
 
     r_ref = max(float(SOLDER_MIN_RADIUS), float(nominal_radius or 15.0))
-    roi_gray = gray[y1:y2, x1:x2]
 
-    # 1. 利用实心圆盘匹配响应图 (box/circle 均值滤波响应) 在暗焊球中心产生强局部极小值，
-    #    对桥连粘连、边界截断同样有效且不会把小过孔误当成大焊球。
-    k_sz = max(5, int(round(r_ref * 1.4)) | 1)
-    blurred = cv2.GaussianBlur(roi_gray, (5, 5), 0)
-    # 与周围局部背景对比的暗度响应
-    bg_sz = max(k_sz * 2 + 1, int(round(r_ref * 3.2)) | 1)
-    local_bg = cv2.GaussianBlur(blurred.astype(np.float32), (bg_sz, bg_sz), 0)
-    darkness = local_bg - blurred.astype(np.float32)
+    # 1. 在向外扩边后的邻域窗口内计算局部背景与实心圆盘暗度匹配响应，再精确裁回 ROI，
+    #    彻底消除小框选区域因边界反射造成的响应塌陷与漂移。
+    k_sz = max(5, int(round(r_ref * 1.35)) | 1)
+    bg_sz = max(k_sz * 2 + 1, int(round(r_ref * 3.4)) | 1)
+    pad_ext = bg_sz
+    ex1, ey1 = max(0, x1 - pad_ext), max(0, y1 - pad_ext)
+    ex2, ey2 = min(w_img, x2 + pad_ext), min(h_img, y2 + pad_ext)
+    ext_gray = gray[ey1:ey2, ex1:ex2]
 
-    # 在圆盘核上平均暗度，抑制小过孔与噪点
+    blurred = cv2.GaussianBlur(ext_gray, (5, 5), 0)
+    local_bg_ext = cv2.GaussianBlur(blurred.astype(np.float32), (bg_sz, bg_sz), 0)
+    darkness_ext = local_bg_ext - blurred.astype(np.float32)
+
     disc_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz)).astype(np.float32)
     disc_k /= max(1.0, float(disc_k.sum()))
-    resp = cv2.filter2D(darkness, -1, disc_k)
+    resp_ext = cv2.filter2D(darkness_ext, -1, disc_k)
 
-    # 非极大值抑制 (局部窗口半径约 1.3 * r_ref)
-    nms_sz = max(5, int(round(r_ref * 2.2)) | 1)
+    # 裁回原始 ROI 区域
+    ox, oy = x1 - ex1, y1 - ey1
+    resp = resp_ext[oy:oy + (y2 - y1), ox:ox + (x2 - x1)]
+    local_bg = local_bg_ext[oy:oy + (y2 - y1), ox:ox + (x2 - x1)]
+
+    # 2. 非极大值抑制（紧凑排布友好：窗口约 1.7 * r_ref，避免邻近暗物吞没真焊球峰值）
+    nms_sz = max(5, int(round(r_ref * 1.7)) | 1)
     dilated = cv2.dilate(resp, np.ones((nms_sz, nms_sz), np.uint8))
-    # 阈值：响应必须为明显暗区
     pos_vals = resp[resp > 0]
-    min_resp = max(6.0, float(np.percentile(pos_vals, 60)) * 0.45) if pos_vals.size > 0 else 8.0
+    min_resp = max(5.0, float(np.percentile(pos_vals, 55)) * 0.40) if pos_vals.size > 0 else 6.0
     cand_ys, cand_xs = np.where((resp == dilated) & (resp >= min_resp))
 
-    # 按响应强度降序排列
     order = np.argsort(-resp[cand_ys, cand_xs])
     existing = list(existing_centers or [])
-    min_dist = r_ref * 1.25
+    min_dist = max(5.0, r_ref * 1.15)
 
     candidates = []
     for idx in order:
         cx_abs = float(cand_xs[idx] + x1)
         cy_abs = float(cand_ys[idx] + y1)
-        # 跳过距离已有焊球或已选候选过近的点
+        # 跳过距离已有有效焊球过近的位置
         if any(math.hypot(cx_abs - ex, cy_abs - ey) < min_dist for ex, ey in existing):
             continue
-        # 校验中心实心暗度（排除空心过孔：中心比外环明显更亮的情况）
+        # 初步核心暗度门控（放宽保护，避免紧邻白环或小框拉低 local_bg 误杀真焊球）
         r_in = max(2, int(r_ref * 0.35))
         ix1, iy1 = max(0, int(cx_abs - r_in)), max(0, int(cy_abs - r_in))
         ix2, iy2 = min(w_img, int(cx_abs + r_in)), min(h_img, int(cy_abs + r_in))
         if ix2 > ix1 and iy2 > iy1:
             core_mean = float(np.mean(gray[iy1:iy2, ix1:ix2]))
             bg_mean = float(local_bg[int(cand_ys[idx]), int(cand_xs[idx])])
-            if core_mean > bg_mean - 4.0:
+            if core_mean > bg_mean - 3.0:
                 continue
-        existing.append((cx_abs, cy_abs))
         candidates.append((cx_abs, cy_abs))
 
+    # 3. 逐一精修、做实心焊球物理真实性校验与非交叉过滤
     results: List[PredictionResult] = []
+    accepted_circles: List[tuple] = []  # (cx, cy, r)
     for cx_abs, cy_abs in candidates:
-        res = detect_single_solder_at_point(
+        res = _detect_single_solder_prepared(
             image_bgr=image_bgr,
+            gray=gray,
+            gx_full=gx_full,
+            gy_full=gy_full,
+            w_img=w_img,
+            h_img=h_img,
+            img_p15=img_p15,
+            img_p85=img_p85,
             cx=cx_abs,
             cy=cy_abs,
             nominal_radius=r_ref,
             min_void_area=min_void_area,
             ref_solder_gray=ref_solder_gray,
         )
-        if res is not None:
-            results.append(res)
+        if res is None:
+            continue
+        rcx, rcy = res["solder_circle"]["center"]
+        rr = float(res["solder_circle"]["radius"])
+        # 确保精修后的补检圆心仍落在用户框选 ROI 内（允许半个半径容差）
+        tol_roi = r_ref * 0.6
+        if not (x1 - tol_roi <= rcx <= x2 + tol_roi and y1 - tol_roi <= rcy <= y2 + tol_roi):
+            continue
+        # 确保精修后不与已有有效焊球或本次已接受的补检焊球交叉重叠
+        if any(math.hypot(rcx - ex, rcy - ey) < max(6.0, (rr + r_ref) * 0.85) for ex, ey in existing):
+            continue
+        if any(math.hypot(rcx - ax, rcy - ay) < max(6.0, (rr + ar) * 0.92) for ax, ay, ar in accepted_circles):
+            continue
+        accepted_circles.append((rcx, rcy, rr))
+        results.append(res)
     return results
