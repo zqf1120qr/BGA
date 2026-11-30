@@ -1290,9 +1290,7 @@ def find_solder_matrix_windows(points, pitch_x, pitch_y, tol_ratio: float = 0.28
 
     for comp_id, comp in enumerate(comps):
         comp_points = [tmp[i] for i in sorted(comp)]
-        if len(comp_points) < min_size:
-            continue
-        if largest >= 80 and len(comp_points) < max(min_size, int(0.05 * largest)):
+        if len(comp_points) < min(min_size, 8):
             continue
 
         xs = [float(p["CenterX"]) for p in comp_points]
@@ -1303,24 +1301,45 @@ def find_solder_matrix_windows(points, pitch_x, pitch_y, tol_ratio: float = 0.28
         y_max = max(ys)
         cols_est = max(1, int(round((x_max - x_min) / max(1e-6, pitch_x))) + 1)
         rows_est = max(1, int(round((y_max - y_min) / max(1e-6, pitch_y))) + 1)
-        if rows_est < 3 or cols_est < 3:
-            continue
 
         density = float(len(comp_points)) / max(1.0, float(rows_est * cols_est))
         fill_vals = np.array([float(p.get("FillDarkRatioF", p.get("FillDarkRatio", 0.0))) for p in comp_points], dtype=np.float32)
         solder_vals = np.array([float(p.get("SolderCoreDarkF", p.get("SolderCoreDark", 0.0))) for p in comp_points], dtype=np.float32)
+        conf_vals = np.array([float(p.get("Conf", 0.0)) for p in comp_points], dtype=np.float32)
         via_like_frac = float(np.mean([
             1.0 if _point_is_via_like(p, radius_ref=float(p.get("RadiusF", p.get("Radius", 0.0)) or 1.0)) else 0.0
             for p in comp_points
         ]))
         fill_med = float(np.median(fill_vals)) if fill_vals.size else 0.0
         solder_med = float(np.median(solder_vals)) if solder_vals.size else 0.0
+        conf_med = float(np.median(conf_vals)) if conf_vals.size else 0.0
 
-        if density < 0.18:
-            continue
-        if fill_med < 0.30 and solder_med < 3.0:
-            continue
-        if via_like_frac > 0.40:
+        is_full_matrix = (rows_est >= 3 and cols_est >= 3)
+        # 兼容画面边缘仅拍入 1~2 列/行的真实 BGA 焊球条带（如相邻芯片部分入镜）：
+        # 需满足连续高密度、高置信度且高实心暗度特征，严防单排过孔/贴片干扰混入。
+        is_strong_edge_strip = (
+            (not is_full_matrix)
+            and max(rows_est, cols_est) >= 5
+            and len(comp_points) >= 8
+            and density >= 0.50
+            and fill_med >= 0.65
+            and solder_med >= 18.0
+            and via_like_frac <= 0.15
+            and conf_med >= 0.50
+        )
+
+        if is_full_matrix:
+            if len(comp_points) < min_size:
+                continue
+            if largest >= 80 and len(comp_points) < max(min_size, int(0.05 * largest)):
+                continue
+            if density < 0.18:
+                continue
+            if fill_med < 0.30 and solder_med < 3.0:
+                continue
+            if via_like_frac > 0.40:
+                continue
+        elif not is_strong_edge_strip:
             continue
 
         windows.append({
@@ -1391,9 +1410,7 @@ def filter_points_to_matrix_components(points, pitch_x, pitch_y, tol_ratio: floa
 
     for comp_id, comp in enumerate(comps):
         comp_points = [tmp[i] for i in sorted(comp)]
-        if len(comp_points) < min_size:
-            continue
-        if largest >= 80 and len(comp_points) < max(min_size, int(0.05 * largest)):
+        if len(comp_points) < min(min_size, 8):
             continue
 
         xs = [float(p["CenterX"]) for p in comp_points]
@@ -1404,24 +1421,45 @@ def filter_points_to_matrix_components(points, pitch_x, pitch_y, tol_ratio: floa
         y_max = max(ys)
         cols_est = max(1, int(round((x_max - x_min) / max(1e-6, pitch_x))) + 1)
         rows_est = max(1, int(round((y_max - y_min) / max(1e-6, pitch_y))) + 1)
-        if rows_est < 3 or cols_est < 3:
-            continue
 
         density = float(len(comp_points)) / max(1.0, float(rows_est * cols_est))
         fill_vals = np.array([float(p.get("FillDarkRatioF", p.get("FillDarkRatio", 0.0))) for p in comp_points], dtype=np.float32)
         solder_vals = np.array([float(p.get("SolderCoreDarkF", p.get("SolderCoreDark", 0.0))) for p in comp_points], dtype=np.float32)
+        conf_vals = np.array([float(p.get("Conf", 0.0)) for p in comp_points], dtype=np.float32)
         via_like_frac = float(np.mean([
             1.0 if _point_is_via_like(p, radius_ref=float(p.get("RadiusF", p.get("Radius", 0.0)) or 1.0)) else 0.0
             for p in comp_points
         ]))
         fill_med = float(np.median(fill_vals)) if fill_vals.size else 0.0
         solder_med = float(np.median(solder_vals)) if solder_vals.size else 0.0
+        conf_med = float(np.median(conf_vals)) if conf_vals.size else 0.0
 
-        if density < 0.18:
-            continue
-        if fill_med < 0.30 and solder_med < 3.0:
-            continue
-        if via_like_frac > 0.40:
+        is_full_matrix = (rows_est >= 3 and cols_est >= 3)
+        # 兼容画面边缘仅拍入 1~2 列/行的真实 BGA 焊球条带（如相邻芯片部分入镜）：
+        # 需满足连续高密度、高置信度且高实心暗度特征，严防单排过孔/贴片干扰混入。
+        is_strong_edge_strip = (
+            (not is_full_matrix)
+            and max(rows_est, cols_est) >= 5
+            and len(comp_points) >= 8
+            and density >= 0.50
+            and fill_med >= 0.65
+            and solder_med >= 18.0
+            and via_like_frac <= 0.15
+            and conf_med >= 0.50
+        )
+
+        if is_full_matrix:
+            if len(comp_points) < min_size:
+                continue
+            if largest >= 80 and len(comp_points) < max(min_size, int(0.05 * largest)):
+                continue
+            if density < 0.18:
+                continue
+            if fill_med < 0.30 and solder_med < 3.0:
+                continue
+            if via_like_frac > 0.40:
+                continue
+        elif not is_strong_edge_strip:
             continue
 
         window = {
