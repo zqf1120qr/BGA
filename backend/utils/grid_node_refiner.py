@@ -32,12 +32,14 @@ try:
         compute_image_intensity_bounds,
         evaluate_solder_ball_authenticity,
         filter_points_by_bga_cluster,
+        suppress_overlapping_solder_points,
     )
 except ImportError:
     from .tool_kit import (
         compute_image_intensity_bounds,
         evaluate_solder_ball_authenticity,
         filter_points_by_bga_cluster,
+        suppress_overlapping_solder_points,
     )
 
 PointDict = Dict[str, Any]
@@ -171,9 +173,10 @@ class GridNodeRefineConfig:
     void_dilate_iter: int = 1
     void_delete_loose_existing: bool = True
 
-    # v5: X-ray 实心焊球物理真实性校验 + 旋转不变局部阵列聚类收口
-    # 拦截通孔/斜拍8字过孔、SMD 贴片半暗端头、空白 PCB 纹理及孤立非阵列干扰元素
+    # v5: X-ray 实心焊球物理真实性校验 + 非交叉冲突消解 + 旋转不变局部阵列聚类收口
+    # 拦截通孔/斜拍8字过孔、SMD 贴片半暗端头、空白 PCB 纹理、重叠假点及孤立非阵列干扰元素
     enable_authenticity_filter: bool = True
+    enable_overlap_suppression: bool = True
     enable_bga_cluster_filter: bool = True
     cluster_min_points: int = 6
 
@@ -1493,11 +1496,12 @@ def _apply_authenticity_and_cluster_filter(
     同时覆盖已拟合正交网格和未拟合网格（如 45° 斜拍旋转 BGA 或纯无 BGA 干扰图）两种路径。
     """
     if not points:
-        return [], [], {"auth_removed": 0, "cluster_removed": 0}
+        return [], [], {"auth_removed": 0, "overlap_removed": 0, "cluster_removed": 0}
 
     cur_points = list(points)
     removed: List[PointDict] = []
     auth_removed_cnt = 0
+    overlap_removed_cnt = 0
     cluster_removed_cnt = 0
 
     if cfg.enable_authenticity_filter and image_bgr is not None:
@@ -1519,6 +1523,13 @@ def _apply_authenticity_and_cluster_filter(
                 auth_removed_cnt += 1
         cur_points = auth_kept
 
+    if cfg.enable_overlap_suppression and len(cur_points) > 1:
+        ov_kept, ov_rem = suppress_overlapping_solder_points(cur_points)
+        if ov_rem:
+            removed.extend(ov_rem)
+            overlap_removed_cnt = len(ov_rem)
+        cur_points = ov_kept
+
     if cfg.enable_bga_cluster_filter and cur_points:
         clus_kept, clus_rem = filter_points_by_bga_cluster(
             cur_points,
@@ -1531,6 +1542,7 @@ def _apply_authenticity_and_cluster_filter(
 
     return cur_points, removed, {
         "auth_removed": int(auth_removed_cnt),
+        "overlap_removed": int(overlap_removed_cnt),
         "cluster_removed": int(cluster_removed_cnt),
     }
 
@@ -1807,6 +1819,7 @@ def refine_points_by_grid_nodes(
         "removed_count": int(len(removed)),
         "added_count": int(len(added)),
         "auth_removed_count": int(extra_stat["auth_removed"]),
+        "overlap_removed_count": int(extra_stat["overlap_removed"]),
         "cluster_removed_count": int(extra_stat["cluster_removed"]),
     }
     return final_points, removed, added, meta

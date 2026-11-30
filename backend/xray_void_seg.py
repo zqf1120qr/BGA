@@ -615,6 +615,107 @@ def predict_and_generate_mask(
     user_void_offset = kwargs.get('void_thresh_offset')
     void_thresh_offset = float(user_void_offset) if user_void_offset is not None else auto_offset
 
+def _resolve_refined_solder_overlaps(
+    valid_solders: List[dict],
+    geoms: List[Optional[dict]],
+    min_gap_px: float = 0.5,
+) -> None:
+    """
+    对 Pass 1/Pass 2 精修后的焊球几何圆执行严格非交叉约束（原地修改 geoms）：
+    1. 若两精修圆发生严重重叠（如径向精修将偏心干扰点吸附到同一颗真焊球上，d < 0.78*(r1+r2)），
+       或离网/补点与主网格真焊球相交（d < 0.98*(r1+r2)），按优先级（网格节点 > 原生检测 > 高置信度 > 高拟合分）剔除劣势圆；
+    2. 若两颗均为相邻的真实焊球（如极密集 BGA 封装）仅发生轻微擦边（0.78*(r1+r2) <= d < r1+r2），
+       不删除任何真焊球，而是沿连心线等比微缩两球半径至严格不相交（r1' + r2' <= d - min_gap_px）。
+    """
+    active = [i for i, g in enumerate(geoms) if g is not None]
+    if len(active) <= 1:
+        return
+
+    def _geom_priority(idx: int):
+        d = valid_solders[idx]
+        g = geoms[idx]
+        on_grid = 1 if g.get("grid_id") is not None else 0
+        is_added = 1 if (d.get("added_by_grid", False) or d.get("recovered_by_grid", False)) else 0
+        conf = float(d.get("conf", 0.0) or 0.0)
+        fit_sc = float(g.get("score", 0.0) or 0.0)
+        return (on_grid, 1 - is_added, 2.0 * conf + 1.5 * fit_sc, conf)
+
+    order = sorted(active, key=_geom_priority, reverse=True)
+    kept: List[int] = []
+
+    # 阶段 1: 剔除重复吸附圆与离网侵占假点
+    for idx in order:
+        g = geoms[idx]
+        d_item = valid_solders[idx]
+        fx, fy, fr = float(g["fx"]), float(g["fy"]), float(g["fr"])
+        gid = g.get("grid_id")
+        row, col = d_item.get("grid_row"), d_item.get("grid_col")
+        is_added = bool(d_item.get("added_by_grid", False) or d_item.get("recovered_by_grid", False))
+
+        drop = False
+        for k_idx in kept:
+            kg = geoms[k_idx]
+            kd = valid_solders[k_idx]
+            kfx, kfy, kfr = float(kg["fx"]), float(kg["fy"]), float(kg["fr"])
+            dist = math.hypot(fx - kfx, fy - kfy)
+            r_sum = fr + kfr
+
+            if dist < 0.78 * r_sum or dist < 1.15 * max(fr, kfr):
+                drop = True
+                break
+
+            kgid = kg.get("grid_id")
+            krow, kcol = kd.get("grid_row"), kd.get("grid_col")
+            kis_added = bool(kd.get("added_by_grid", False) or kd.get("recovered_by_grid", False))
+
+            same_grid_distinct_node = (
+                gid is not None
+                and kgid is not None
+                and int(gid) == int(kgid)
+                and row is not None and col is not None
+                and krow is not None and kcol is not None
+                and (int(row) != int(krow) or int(col) != int(kcol))
+            )
+            if same_grid_distinct_node and not is_added and not kis_added:
+                continue
+
+            if (gid is not None or kgid is not None) and dist < 0.98 * r_sum:
+                drop = True
+                break
+            if gid is None and kgid is None and dist < 0.90 * r_sum:
+                drop = True
+                break
+
+        if drop:
+            geoms[idx] = None
+        else:
+            kept.append(idx)
+
+    # 阶段 2: 对极密集封装下相邻真焊球的轻微半径擦边做相切防交叉微缩（绝不删除真焊球）
+    for _ in range(3):
+        modified = False
+        for a_pos in range(len(kept)):
+            i = kept[a_pos]
+            gi = geoms[i]
+            if gi is None:
+                continue
+            for b_pos in range(a_pos + 1, len(kept)):
+                j = kept[b_pos]
+                gj = geoms[j]
+                if gj is None:
+                    continue
+                dist = math.hypot(gi["fx"] - gj["fx"], gi["fy"] - gj["fy"])
+                r_sum = gi["fr"] + gj["fr"]
+                target_sum = dist - min_gap_px
+                if r_sum > target_sum and target_sum >= 2.0 * float(SOLDER_MIN_RADIUS):
+                    scale = target_sum / max(1e-6, r_sum)
+                    gi["fr"] = max(float(SOLDER_MIN_RADIUS), float(gi["fr"]) * scale)
+                    gj["fr"] = max(float(SOLDER_MIN_RADIUS), float(gj["fr"]) * scale)
+                    modified = True
+        if not modified:
+            break
+
+
 def _refine_single_solder_geometry(
     data: dict,
     gray: np.ndarray,
@@ -983,6 +1084,9 @@ def predict_and_generate_mask(
             geom["fy"] = float(fy2 + y1)
             geom["fr"] = float(fr2)
             geom["score"] = float(score2)
+
+    # Pass 2.5: 精修焊球几何非交叉约束（彻底消除重复吸附圆、离网间隙侵占，并对密集封装相邻真焊球做相切微缩保护）
+    _resolve_refined_solder_overlaps(valid_solders, geoms)
 
     # Pass 3: 并发执行逐焊球气泡分割与空洞率计算
     def _void_worker(pair):

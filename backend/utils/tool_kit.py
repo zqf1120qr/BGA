@@ -3009,3 +3009,102 @@ def filter_points_by_bga_cluster(
                 kept.append(points[idx])
 
     return kept, removed
+
+
+def suppress_overlapping_solder_points(
+    points: List[PointDict],
+    severe_overlap_ratio: float = 0.78,
+    offgrid_conflict_ratio: float = 1.02,
+    same_offgrid_ratio: float = 0.92,
+) -> Tuple[List[PointDict], List[PointDict]]:
+    """
+    基于物理非交叉原则对焊球候选点执行去重与冲突消解：
+    真实 BGA 焊球在 2D 投影中不会彼此穿刺交叉。该方法按优先级（主网格节点 > 原生检测 > 高置信度 >
+    小网格残差 > 高实心视觉分）排序并消解冲突：
+      1. 严重重叠/完全重影（d < severe_overlap_ratio * (r1 + r2) 或 d < 1.15 * max(r1, r2)）：无条件剔除低优先级方；
+      2. 离网点或补点与主网格真焊球相交/紧贴侵占（d < offgrid_conflict_ratio * (r1 + r2)）：剔除离网/补点劣势方；
+      3. 同网格不同合法相邻节点且非重影（如密集封装真焊球相邻相切）：保留两颗真焊球，交由精修阶段做相切半径微调；
+      4. 双方均离网（如旋转角 BGA）且明显相交穿透（d < same_offgrid_ratio * (r1 + r2)）：剔除低优先级方。
+    """
+    if len(points) <= 1:
+        return list(points), []
+
+    def _priority(p: PointDict) -> Tuple[int, int, float, float]:
+        on_grid = 1 if p.get("GridId") is not None else 0
+        is_added = 1 if (p.get("AddedByGrid", False) or p.get("AddedByGridNode", False)) else 0
+        conf = float(p.get("Conf", 0.0) or 0.0)
+        residual = float(p.get("GridResidual", 0.0) or 0.0)
+        solid = 1.0 if p.get("GridNodeVisualSolid", False) else 0.0
+        solder_sc = float(p.get("GridNodeSolderScore", 0.0) or 0.0)
+        ns = float(p.get("GridDirectNeighborSupport", 0.0) or 0.0)
+        score = 2.5 * conf + 0.8 * solid + 0.18 * solder_sc + 0.15 * ns - 0.12 * min(12.0, residual)
+        # 网格点优先于离网点；原生检测优先于纯补点
+        return (on_grid, 1 - is_added, score, -residual)
+
+    order = sorted(range(len(points)), key=lambda i: _priority(points[i]), reverse=True)
+    kept_indices: List[int] = []
+    removed: List[PointDict] = []
+
+    for idx in order:
+        p = points[idx]
+        cx = float(p["CenterX"])
+        cy = float(p["CenterY"])
+        r = max(2.0, float(p.get("Radius", 6.0)))
+        gid = p.get("GridId")
+        row = p.get("GridRow")
+        col = p.get("GridCol")
+        is_added = bool(p.get("AddedByGrid", False) or p.get("AddedByGridNode", False))
+
+        conflict_reason = ""
+        for k_idx in kept_indices:
+            kp = points[k_idx]
+            kcx = float(kp["CenterX"])
+            kcy = float(kp["CenterY"])
+            kr = max(2.0, float(kp.get("Radius", 6.0)))
+            dist = math.hypot(cx - kcx, cy - kcy)
+            r_sum = r + kr
+
+            # 1. 完全重影或严重中心重叠（无论网格状态均直接去重）
+            if dist < severe_overlap_ratio * r_sum or dist < 1.15 * max(r, kr):
+                conflict_reason = "overlap_duplicate_center"
+                break
+
+            kgid = kp.get("GridId")
+            krow = kp.get("GridRow")
+            kcol = kp.get("GridCol")
+            kis_added = bool(kp.get("AddedByGrid", False) or kp.get("AddedByGridNode", False))
+
+            # 2. 双方属于同一网格的不同合法节点（例如密集封装相邻两颗真焊球相切）：保护不删
+            same_grid_distinct_node = (
+                gid is not None
+                and kgid is not None
+                and int(gid) == int(kgid)
+                and row is not None and col is not None
+                and krow is not None and kcol is not None
+                and (int(row) != int(krow) or int(col) != int(kcol))
+            )
+            if same_grid_distinct_node and not is_added and not kis_added:
+                continue
+
+            # 3. 至少一方在网格上且另一方为离网缝隙点/不同网格/网格补点：禁止相交侵占
+            if gid is not None or kgid is not None:
+                if dist < offgrid_conflict_ratio * r_sum:
+                    conflict_reason = "overlap_offgrid_or_added_conflict"
+                    break
+            else:
+                # 4. 双方均离网（如旋转 45° BGA）：禁止明显交叉穿透
+                if dist < same_offgrid_ratio * r_sum:
+                    conflict_reason = "overlap_offgrid_penetration"
+                    break
+
+        if conflict_reason:
+            q = dict(p)
+            q["RejectReason"] = conflict_reason
+            removed.append(q)
+        else:
+            kept_indices.append(idx)
+
+    # 保持输入顺序稳定输出
+    kept_set = set(kept_indices)
+    kept = [points[i] for i in range(len(points)) if i in kept_set]
+    return kept, removed
