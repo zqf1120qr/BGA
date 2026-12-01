@@ -26,14 +26,20 @@ from __future__ import annotations
 import datetime
 import os
 from typing import Any, Dict, List, Optional
+from xml.sax.saxutils import escape as _xml_escape
 
 from desktop_app.core.inspection_manager import SolderBallRecord
-from desktop_app.ui.styles.color_palette import DefectColors
-from desktop_app.utils.defect_renderer import render_defect_only_preview
+from desktop_app.utils.defect_renderer import DefectColors, render_defect_only_preview
 
 FONT_NAME = "Helvetica"
 # 报告中送检工件的计量单位（如：件 / 颗 / 块，集中配置便于按甲方要求调整）
 BOARD_UNIT = "件"
+
+
+def _meta_text(value: Optional[str], fallback: str = "/") -> str:
+    """报告抬头信息文本规范化：去空白、XML 转义；留空回退为斜杠符号"""
+    txt = (value or "").strip()
+    return _xml_escape(txt) if txt else fallback
 
 
 from reportlab.platypus.flowables import Flowable
@@ -205,6 +211,9 @@ def _build_batch_xray_cover_flowables(
     void_threshold: Optional[float] = None,
     report_version: Optional[str] = None,
     version_note: Optional[str] = None,
+    customer_name: Optional[str] = None,
+    batch_no: Optional[str] = None,
+    product_no: Optional[str] = None,
 ) -> list:
     """
     构建批量报告的封面/总览页: 100% 遵照优化后的《X 射线检测报告》标准格式
@@ -301,9 +310,9 @@ def _build_batch_xray_cover_flowables(
 
     table_data = [
         # 行 0
-        [_c_bold("客户名称"), _c_center("/"), _c_bold("批次号"), _c_center("/")],
+        [_c_bold("客户名称"), _c_center(_meta_text(customer_name)), _c_bold("批次号"), _c_center(_meta_text(batch_no))],
         # 行 1
-        [_c_bold("产品名称"), Paragraph(f"<b>{batch_title}</b>", styles["cell_bold_center"]), _c_bold("产品编号"), _c_center("/")],
+        [_c_bold("产品名称"), Paragraph(f"<b>{_meta_text(batch_title, '')}</b>", styles["cell_bold_center"]), _c_bold("产品编号"), _c_center(_meta_text(product_no))],
         # 行 2: 送检数量居中，不加焊球数量 (跨 1~3)
         [_c_bold("送检数量"), _c_center(f"{total_boards} {BOARD_UNIT}"), "", ""],
         # 行 3: 送检位号居中 (跨 1~3)，显示文件夹名称
@@ -485,6 +494,8 @@ def _build_single_item_flowables(
     back_to_overview_key: Optional[str] = None,
     bridge_defects: Optional[List[Dict[str, Any]]] = None,
     product_name: Optional[str] = None,
+    batch_no: Optional[str] = None,
+    product_no: Optional[str] = None,
     report_version: Optional[str] = None,
     version_note: Optional[str] = None,
 ) -> list:
@@ -587,11 +598,11 @@ def _build_single_item_flowables(
     t0_data = [
         [
             Paragraph("<b>产品名称:</b>", styles["cell_bold"]),
-            Paragraph(product_name or image_name, styles["cell"]),
+            Paragraph(_meta_text(product_name, _xml_escape(image_name)), styles["cell"]),
             Paragraph("<b>批次号:</b>", styles["cell_bold"]),
-            Paragraph("/", styles["cell"]),
+            Paragraph(_meta_text(batch_no), styles["cell"]),
             Paragraph("<b>产品编号:</b>", styles["cell_bold"]),
-            Paragraph("/", styles["cell"]),
+            Paragraph(_meta_text(product_no), styles["cell"]),
         ],
         [
             Paragraph("<b>送检位号:</b>", styles["cell_bold"]),
@@ -658,11 +669,11 @@ def _build_single_item_flowables(
     # 3. 虚焊少锡 -> 荧光洋红 '#ff00b8' (图例 ● 虚焊少锡，与视口标注同色)
     col_v = "#d97706"
     col_b = "#dc2626"
-    col_i = DefectColors.INSUFF_NG_HEX
+    col_i = DefectColors.INSUFF_NG_COLOR.name()
 
     col_f_v = "#d97706"
     col_f_b = "#dc2626"
-    col_f_i = DefectColors.INSUFF_NG_HEX
+    col_f_i = DefectColors.INSUFF_NG_COLOR.name()
 
     col_w4 = [4.5 * cm, 4.5 * cm, 4.5 * cm, 4.5 * cm]
     def _th_w(t): return Paragraph(f"<font color='#ffffff'><b>{t}</b></font>", styles["header_white"])
@@ -754,7 +765,7 @@ def _build_single_item_flowables(
                 [
                     Paragraph("<font color='#d97706'><b>●</b></font> 空洞超标", styles["cell"]),
                     Paragraph("<font color='#dc2626'><b>●</b></font> 桥连短路", styles["cell"]),
-                    Paragraph(f"<font color='{DefectColors.INSUFF_NG_HEX}'><b>●</b></font> 虚焊少锡", styles["cell"]),
+                    Paragraph(f"<font color='{DefectColors.INSUFF_NG_COLOR.name()}'><b>●</b></font> 虚焊少锡", styles["cell"]),
                     Paragraph("<font color='#0891b2'><b>●</b></font> 人工排除", styles["cell"]),
                     Paragraph("<font color='#10b981'><b>○</b></font> 正常合格(底图零遮挡)", styles["cell"]),
                 ]
@@ -937,6 +948,8 @@ def export_inspection_pdf(
     image_path: str | None = None,
     bridge_defects: List[Dict[str, Any]] | None = None,
     product_name: Optional[str] = None,
+    batch_no: Optional[str] = None,
+    product_no: Optional[str] = None,
     progress_callback: Optional[Any] = None,
     report_version: Optional[str] = None,
     version_note: Optional[str] = None,
@@ -986,6 +999,8 @@ def export_inspection_pdf(
         bookmark_key="bga_single_overview",
         bridge_defects=bridge_defects,
         product_name=product_name,
+        batch_no=batch_no,
+        product_no=product_no,
         report_version=report_version,
         version_note=version_note,
     )
@@ -1009,6 +1024,9 @@ def export_batch_inspection_pdf(
     batch_summary: Optional[Dict[str, Any]] = None,
     batch_product_name: Optional[str] = None,
     batch_folder_name: Optional[str] = None,
+    batch_customer_name: Optional[str] = None,
+    batch_no: Optional[str] = None,
+    batch_product_no: Optional[str] = None,
     progress_callback: Optional[Any] = None,
     report_version: Optional[str] = None,
     version_note: Optional[str] = None,
@@ -1065,6 +1083,9 @@ def export_batch_inspection_pdf(
         folder_name=folder_name,
         report_version=report_version,
         version_note=version_note,
+        customer_name=batch_customer_name,
+        batch_no=batch_no,
+        product_no=batch_product_no,
     )
     story.extend(cover_flowables)
 
@@ -1125,6 +1146,8 @@ def export_batch_inspection_pdf(
             back_to_overview_key=list_key,
             bridge_defects=bridge_defects,
             product_name=unified_product_name,
+            batch_no=batch_no,
+            product_no=batch_product_no,
         )
         story.extend(item_flowables)
 

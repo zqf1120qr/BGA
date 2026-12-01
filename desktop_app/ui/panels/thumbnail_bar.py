@@ -290,6 +290,7 @@ class BatchThumbnailBar(QFrame):
     sig_remove_image_requested = Signal(int)
     sig_retest_all_ng = Signal()
     sig_batch_replace_requested = Signal()
+    sig_clear_all_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -363,8 +364,20 @@ class BatchThumbnailBar(QFrame):
         )
         self.btn_batch_replace.clicked.connect(self.sig_batch_replace_requested.emit)
 
+        self.btn_clear_all = QPushButton("清空图像")
+        self.btn_clear_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_all.setToolTip("清空当前批次队列中的全部图像，重新选择单张图片或批目录（会丢弃未保存的检测与复核结果）")
+        self.btn_clear_all.setStyleSheet(
+            "QPushButton { background-color: #1f1626; color: #f0abfc; border: 1px solid #7e22ce; "
+            "border-radius: 4px; font-size: 11px; padding: 2px 8px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #3b1750; border-color: #d946ef; }"
+            "QPushButton:disabled { color: #64748b; border-color: #334155; background-color: #0f172a; }"
+        )
+        self.btn_clear_all.clicked.connect(self.sig_clear_all_requested.emit)
+
         nav_row.addWidget(self.btn_retest_ng)
         nav_row.addWidget(self.btn_batch_replace)
+        nav_row.addWidget(self.btn_clear_all)
 
         # 批次质量指标徽章
         self.lbl_badge_total = QLabel("总数: 0")
@@ -407,6 +420,12 @@ class BatchThumbnailBar(QFrame):
 
         self.scroll_area.setWidget(self.cards_container)
         main_layout.addWidget(self.scroll_area)
+
+    def resizeEvent(self, event):
+        """窄视口时隐藏操作提示文案，把宽度优先让给按钮与批次统计徽章"""
+        super().resizeEvent(event)
+        if hasattr(self, "lbl_hint"):
+            self.lbl_hint.setVisible(self.width() >= 1000)
 
     def _create_card(self, idx: int, fp: str) -> ThumbnailCard:
         card = ThumbnailCard(index=idx, file_path=fp, parent=self.cards_container)
@@ -502,13 +521,19 @@ class BatchThumbnailBar(QFrame):
             self.set_current_index(next_idx, scroll_to=True)
 
     def clear(self):
-        """清空胶卷与卡片"""
+        """清空胶卷与卡片，并把计数/徽章/导航按钮复位（避免切换单图后残留旧目录卡片）"""
         for card in self.cards:
             self.cards_layout.removeWidget(card)
             card.deleteLater()
         self.cards.clear()
         self.image_paths.clear()
         self.current_index = -1
+        self.lbl_counter.setText("[ 0 / 0 ]  无待检图像")
+        self.lbl_badge_total.setText("总数: 0")
+        self.lbl_badge_pass.setText("合格: 0")
+        self.lbl_badge_ng.setText("缺陷: 0")
+        self.btn_prev.setEnabled(False)
+        self.btn_next.setEnabled(False)
 
     def set_current_index(self, index: int, scroll_to: bool = True):
         """设置当前高亮选中的图像序号"""

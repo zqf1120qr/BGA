@@ -22,6 +22,8 @@ import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractSlider,
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QComboBox,
@@ -29,9 +31,11 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
@@ -40,6 +44,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSplitter,
     QStatusBar,
+    QTextEdit,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -506,6 +511,11 @@ class MainWindow(QMainWindow):
         # 否则会出现「按钮显示 全部细轮廓、画面却按 纯原图 不画任何标注」的错位假象
         self._sync_view_mode_from_config()
         self._apply_toolbar_responsive(self.width())
+
+        # 应用级事件过滤：让 ← / → 在任何焦点控件下都能切图（见 eventFilter）
+        _app_inst = QApplication.instance()
+        if _app_inst is not None:
+            _app_inst.installEventFilter(self)
 
 
         # 4. 后台静默预热深度学习模型 (预热 GPU/CPU，消除首次点击的冷启动等待)
@@ -1063,6 +1073,7 @@ class MainWindow(QMainWindow):
         self.thumbnail_bar.sig_remove_image_requested.connect(self._handle_remove_image)
         self.thumbnail_bar.sig_retest_all_ng.connect(self._handle_retest_all_ng)
         self.thumbnail_bar.sig_batch_replace_requested.connect(self._handle_batch_replace_images)
+        self.thumbnail_bar.sig_clear_all_requested.connect(self._handle_clear_batch)
 
         # 控制面板交互
         self.panel_control.sig_open_image.connect(self.load_image)
@@ -1208,6 +1219,7 @@ class MainWindow(QMainWindow):
         self.crop_temp_map.clear()
         self.is_image_cropped = False
         self.current_batch_index = 0
+        self.thumbnail_bar.clear()
         self.thumbnail_bar.hide()
 
         self.current_img_path = file_path
@@ -1253,10 +1265,54 @@ class MainWindow(QMainWindow):
         self.navigate_to_image(0)
         self.lbl_status_msg.setText(f"已就绪批量检测队列: 共 {len(all_files)} 张图像 (支持点击胶卷或键盘 ← / → 快速切图)")
 
+    def _restore_thumbnail_statuses(self):
+        """按 slot_id 回填胶卷卡片状态（PASS / NG / 复核 / 待复测 / 待检）"""
+        if not hasattr(self, "thumbnail_bar"):
+            return
+        for idx, (fp, sid) in enumerate(zip(self.batch_files, self.batch_slots)):
+            if idx >= len(self.thumbnail_bar.cards):
+                break
+            if sid in self.pending_retest_slots:
+                self.thumbnail_bar.set_item_status(idx, "RETEST")
+                continue
+            res = self.batch_results.get(sid)
+            if res is None:
+                continue
+            try:
+                tmp = InspectionSession()
+                tmp.load_from_pipeline_result(
+                    image_path=fp,
+                    raw_mat=None,
+                    result=res,
+                    ng_void_thresh=self.config.ng_void_threshold,
+                    undersize_thresh=self.config.undersize_threshold,
+                )
+                rev = self.batch_review_overrides.get(sid, {})
+                if rev:
+                    self._apply_cached_reviews(tmp, rev)
+                    tmp.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
+                self.thumbnail_bar.set_item_status(idx, tmp.board_status)
+            except Exception:
+                # 状态回填失败不影响队列本身，卡片保持"待检"外观
+                pass
+
     def append_images(self, file_paths: list[str]):
-        """向当前批次队列追加新图像（保留已有检测结果与人工复核状态）"""
+        """向当前批次队列追加新图像（保留已有检测结果与人工复核状态）
+
+        支持两种入口：
+        1. 单图模式（未打开胶卷栏）→ 追加后自动升级为批次队列并显示缩略图胶卷；
+        2. 批次模式 → 直接接在当前胶卷末尾，已有板卡的结果与复核状态完整保留。
+        """
         if not file_paths:
             return
+
+        # 尚未载入任何图像时，第一张按"打开单图"处理，其余继续追加
+        if not self.batch_files:
+            self.load_image(file_paths[0])
+            file_paths = file_paths[1:]
+            if not file_paths:
+                return
+
         valid_new = []
         for fp in file_paths:
             if not os.path.isfile(fp):
@@ -1269,32 +1325,35 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "所选图像已存在于当前批次中或文件无效")
             return
 
-        was_single_mode = len(self.batch_files) <= 1
         for fp in valid_new:
+            # 新增板卡只入队并标为待检：不再写入 pending_retest_slots，
+            # 否则卡片会被渲染成"待复测"，与真实语义（从未检测过）不符。
+            # 检测范围判定依赖 "sid not in batch_results"，新增图天然属于待检项。
             sid = new_slot_id()
             self.batch_files.append(fp)
             self.batch_slots.append(sid)
-            self.pending_retest_slots.add(sid)
             if self.report_version > 0:
                 self.retest_notes.append(f"新增板卡: {os.path.basename(fp)}")
 
         self.has_unsaved_project_changes = True
-        self._refresh_project_status_badge()
-        self.thumbnail_bar.show()
-        if was_single_mode and len(self.thumbnail_bar.cards) == 0:
-            self.thumbnail_bar.load_images(self.batch_files)
-            # 同步已有单图状态
-            if self.batch_slots and self.batch_slots[0] in self.batch_results:
-                self.thumbnail_bar.set_item_status(0, self.session.board_status)
-            if 0 <= self.current_batch_index < len(self.batch_files):
-                self.thumbnail_bar.set_current_index(self.current_batch_index, scroll_to=False)
-        else:
-            self.thumbnail_bar.append_images(valid_new)
 
+        # 同步胶卷：条带与批次文件数量不一致（刚由单图模式升级、或历史遗留卡片）时整体重建，
+        # 否则只做增量追加，避免新旧索引错位导致点击缩略图跳到别的板卡。
+        expected_old = len(self.batch_files) - len(valid_new)
+        if expected_old > 0 and len(self.thumbnail_bar.cards) == expected_old:
+            self.thumbnail_bar.append_images(valid_new)
+        else:
+            self.thumbnail_bar.load_images(self.batch_files)
+            self._restore_thumbnail_statuses()
+
+        self.thumbnail_bar.show()
+        if 0 <= self.current_batch_index < len(self.batch_files):
+            self.thumbnail_bar.set_current_index(self.current_batch_index, scroll_to=False)
+
+        self._refresh_project_status_badge()
         self.lbl_status_msg.setText(
             f"已追加 {len(valid_new)} 张图像至批次队列（共 {len(self.batch_files)} 张），点击【开始执行质检任务】可仅检测新增图像"
         )
-        self._refresh_project_status_badge()
 
     def _build_config_snapshot(self) -> dict:
         return {
@@ -1305,6 +1364,9 @@ class MainWindow(QMainWindow):
             "view_mode": str(self.config.view_mode),
             "overlay_alpha": float(self.config.overlay_alpha),
             "product_name": self.panel_control.get_product_name() if hasattr(self, "panel_control") else "",
+            "customer_name": self.panel_control.get_customer_name() if hasattr(self, "panel_control") else "",
+            "batch_no": self.panel_control.get_batch_no() if hasattr(self, "panel_control") else "",
+            "product_no": self.panel_control.get_product_no() if hasattr(self, "panel_control") else "",
         }
 
     def save_project(self, save_as: bool = False) -> bool:
@@ -1406,6 +1468,12 @@ class MainWindow(QMainWindow):
             self.config.conf_threshold = float(snap["conf_threshold"])
         if "product_name" in snap and hasattr(self, "panel_control"):
             self.panel_control.edit_product_name.setText(str(snap["product_name"]))
+        if hasattr(self, "panel_control"):
+            self.panel_control.set_report_meta({
+                "customer_name": snap.get("customer_name", ""),
+                "batch_no": snap.get("batch_no", ""),
+                "product_no": snap.get("product_no", ""),
+            })
         if hasattr(self, "panel_param") and hasattr(self.panel_param, "sync_from_config"):
             self.panel_param.sync_from_config()
 
@@ -1416,29 +1484,12 @@ class MainWindow(QMainWindow):
         self.batch_review_overrides = loaded["batch_review_overrides"]
 
         if len(self.batch_files) > 1:
-            self.thumbnail_bar.show()
             self.thumbnail_bar.load_images(self.batch_files)
             # 恢复每张卡片的状态（PASS / NG / 复核 / 待复测 / 待检）
-            for idx, (fp, sid) in enumerate(zip(self.batch_files, self.batch_slots)):
-                if sid in self.pending_retest_slots:
-                    self.thumbnail_bar.set_item_status(idx, "RETEST")
-                    continue
-                res = self.batch_results.get(sid)
-                if res is not None:
-                    tmp = InspectionSession()
-                    tmp.load_from_pipeline_result(
-                        image_path=fp,
-                        raw_mat=None,
-                        result=res,
-                        ng_void_thresh=self.config.ng_void_threshold,
-                        undersize_thresh=self.config.undersize_threshold,
-                    )
-                    rev = self.batch_review_overrides.get(sid, {})
-                    if rev:
-                        self._apply_cached_reviews(tmp, rev)
-                        tmp.re_evaluate(self.config.ng_void_threshold, self.config.undersize_threshold)
-                    self.thumbnail_bar.set_item_status(idx, tmp.board_status)
+            self._restore_thumbnail_statuses()
+            self.thumbnail_bar.show()
         else:
+            self.thumbnail_bar.clear()
             self.thumbnail_bar.hide()
 
         self.navigate_to_image(0)
@@ -1537,6 +1588,67 @@ class MainWindow(QMainWindow):
         next_idx = min(index, len(self.batch_files) - 1)
         self.navigate_to_image(next_idx)
         self._refresh_project_status_badge()
+
+    def _handle_clear_batch(self):
+        """一键清空当前批次全部已选图像，回到可重新选图/选目录的空状态"""
+        if not self.batch_files:
+            self.lbl_status_msg.setText("当前没有已加载图像，可直接打开单张图片或批量检测目录")
+            return
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "提示", "质检任务正在执行，请先点击【终止任务】后再清空图像")
+            return
+
+        need_confirm = bool(self.batch_results) or self.has_unsaved_project_changes
+        if need_confirm:
+            reply = QMessageBox.question(
+                self,
+                "清空图像",
+                f"确定清空当前批次队列中的全部 {len(self.batch_files)} 张图像吗？\n"
+                "已检测结果、人工复核记录与待复测标记将一并清除"
+                + ("，且当前工程有未保存的改动。" if self.has_unsaved_project_changes else "。"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        # 1. 工程与报告状态复位 (同时清理解包出来的临时工作目录)
+        self._reset_project_state()
+
+        # 2. 队列与缓存复位
+        self.batch_files.clear()
+        self.batch_slots.clear()
+        self.batch_results.clear()
+        self.batch_review_overrides.clear()
+        self.crop_temp_map.clear()
+        self.pending_retest_slots.clear()
+        self.retest_notes.clear()
+        self.report_history.clear()
+        self.current_batch_index = -1
+        self.current_folder_name = ""
+
+        # 3. 视口与图像状态复位
+        self.current_img_path = ""
+        self.original_cv_mat = None
+        self.active_cv_mat = None
+        self.is_image_cropped = False
+        self.canvas.set_image_mat(None)
+        self.panel_control.set_current_filename("(未加载)")
+        self.panel_control.btn_reset_img.hide()
+        self.panel_control.show_crop_actions(False)
+
+        # 4. 看板与明细复位
+        self.session = InspectionSession()
+        self.panel_result.update_summary(self.session.get_summary_stats())
+        self.panel_defect_table.load_data([])
+        self.panel_control.set_dirty_state(False)
+
+        # 5. 胶卷栏复位并收起
+        self.thumbnail_bar.clear()
+        self.thumbnail_bar.hide()
+
+        self._refresh_project_status_badge()
+        self.lbl_status_msg.setText("已清空全部图像，请重新选择单张图片、批量目录或追加图像")
 
     def _handle_retest_all_ng(self):
         """一键复测当前批次中所有判定为 NG 的板卡"""
@@ -1709,18 +1821,9 @@ class MainWindow(QMainWindow):
 
     def keyPressEvent(self, event: QKeyEvent):
         """全局键盘切图快捷键支持 (← 上一张, → 下一张, Esc 恢复隐藏标注)"""
-        if event.key() == Qt.Key.Key_Left:
-            if len(self.batch_files) > 1 and self.current_batch_index > 0:
-                if self.worker and self.worker.isRunning():
-                    self.is_auto_follow_inspection = False
-                self.navigate_to_image(self.current_batch_index - 1)
-                event.accept()
-                return
-        elif event.key() == Qt.Key.Key_Right:
-            if len(self.batch_files) > 1 and self.current_batch_index < len(self.batch_files) - 1:
-                if self.worker and self.worker.isRunning():
-                    self.is_auto_follow_inspection = False
-                self.navigate_to_image(self.current_batch_index + 1)
+        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            delta = -1 if event.key() == Qt.Key.Key_Left else 1
+            if self._switch_image_by_delta(delta):
                 event.accept()
                 return
         elif event.key() == Qt.Key.Key_Escape:
@@ -1728,6 +1831,57 @@ class MainWindow(QMainWindow):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    # ==============================================================
+    # ========== 🌟 [方向键全局切图: 应用级事件过滤] ================
+    # ==============================================================
+    # 之前只在主窗口/画布的 keyPressEvent 里处理 ← / →，实际焦点常落在
+    # 视图模式 QRadioButton（同一按钮组内方向键会被消费）或表格/滚动区上，
+    # 事件根本传不到窗口，表现为"按左右键不切图"。
+    # 改为在 QApplication 层拦截，仅让文本输入类控件保留原生光标移动能力。
+    def _arrow_key_blocked_widget_types(self) -> tuple:
+        return (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox, QAbstractSlider)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            if self._can_intercept_arrow_key():
+                delta = -1 if event.key() == Qt.Key.Key_Left else 1
+                if self._switch_image_by_delta(delta):
+                    event.accept()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _can_intercept_arrow_key(self) -> bool:
+        """判断当前是否应由主窗口接管方向键做切图"""
+        if len(self.batch_files) < 2:
+            return False
+        # 有模态对话框（保存/提示/进度）时把方向键还给对话框按钮导航
+        if QApplication.activeModalWidget() is not None:
+            return False
+        focus_w = QApplication.focusWidget()
+        if focus_w is None:
+            return self.isActiveWindow()
+        if focus_w is not self and not self.isAncestorOf(focus_w):
+            return False
+        # 文本输入 / 数值微调 / 下拉框 / 滑块需要方向键完成光标与取值操作
+        if isinstance(focus_w, self._arrow_key_blocked_widget_types()):
+            return False
+        # 正在编辑的单元格编辑器（内嵌 QLineEdit 已在上方拦截，这里再兜底判断一次）
+        if focus_w.parent() is not None and isinstance(focus_w.parent(), self._arrow_key_blocked_widget_types()):
+            return False
+        return True
+
+    def _switch_image_by_delta(self, delta: int) -> bool:
+        """按步长切换当前查看的板卡图像；越界时不做处理（把方向键留给控件原生行为）"""
+        if len(self.batch_files) < 2:
+            return False
+        target = self.current_batch_index + delta
+        if target < 0 or target >= len(self.batch_files):
+            return False
+        if self.worker and self.worker.isRunning():
+            self.is_auto_follow_inspection = False
+        self.navigate_to_image(target)
+        return True
 
     def _handle_restore_annotations(self):
         """一键恢复所有被手动点击消隐的缺陷标注显示"""
@@ -2565,6 +2719,13 @@ class MainWindow(QMainWindow):
                     )
                     product_name = user_product_name or folder_name
 
+                    # 报告抬头四项信息（产品名称/客户名称/批次号/产品编号）
+                    report_meta = (
+                        self.panel_control.get_report_meta()
+                        if hasattr(self, "panel_control") and self.panel_control
+                        else {"product_name": "", "customer_name": "", "batch_no": "", "product_no": ""}
+                    )
+
                     # 注入当前判废门限参数
                     cur_params = self.param_panel.get_params() if hasattr(self, "param_panel") and self.param_panel else {}
                     v_th = cur_params.get("void_area_thresh", getattr(self.session, "void_thresh", 0.15))
@@ -2579,6 +2740,9 @@ class MainWindow(QMainWindow):
                         batch_items=completed_items,
                         batch_product_name=product_name,
                         batch_folder_name=folder_name,
+                        batch_customer_name=report_meta["customer_name"],
+                        batch_no=report_meta["batch_no"],
+                        batch_product_no=report_meta["product_no"],
                         progress_callback=on_pdf_progress,
                         report_version=ver_tag,
                         version_note=note_str or None,
@@ -2648,6 +2812,8 @@ class MainWindow(QMainWindow):
                         image_path=self.current_img_path,
                         bridge_defects=self.session.bridge_defects,
                         product_name=user_product_name or None,
+                        batch_no=(self.panel_control.get_batch_no() if hasattr(self, "panel_control") and self.panel_control else None),
+                        product_no=(self.panel_control.get_product_no() if hasattr(self, "panel_control") and self.panel_control else None),
                         progress_callback=on_single_pdf_progress,
                         report_version=ver_tag,
                         version_note=note_str or None,

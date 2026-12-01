@@ -88,7 +88,7 @@ class ControlActionPanel(QFrame):
         self.btn_append_imgs = QPushButton("追加图像")
         self.btn_append_imgs.setMinimumHeight(30)
         self.btn_append_imgs.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_append_imgs.setToolTip("向当前批次队列追加新板卡图像（保留已有检测与人工复核结果）")
+        self.btn_append_imgs.setToolTip("向当前批次队列追加新板卡图像（单图模式下追加会自动升级为批次队列；保留已有检测与人工复核结果）")
         self.btn_append_imgs.clicked.connect(self._select_append_images)
 
         self.btn_open_proj = QPushButton("打开工程")
@@ -123,6 +123,29 @@ class ControlActionPanel(QFrame):
             l.setStyleSheet("color: #94a3b8; font-size: 11px;")
             return l
 
+        def _mk_input(placeholder: str) -> QLineEdit:
+            """统一质感的报告信息输入框 (产品名称/客户名称/批次号/产品编号)"""
+            e = QLineEdit()
+            e.setPlaceholderText(placeholder)
+            e.setStyleSheet("""
+                QLineEdit {
+                    background-color: #0b1120;
+                    color: #f1f5f9;
+                    border: 1px solid #334155;
+                    border-radius: 4px;
+                    font-size: 12px;
+                    padding: 3px 6px;
+                }
+                QLineEdit:hover {
+                    border: 1px solid #475569;
+                }
+                QLineEdit:focus {
+                    border: 1px solid #38bdf8;
+                    background-color: #0f172a;
+                }
+            """)
+            return e
+
         file_grid.addWidget(_mk_key("当前板卡/图片:"), 0, 0)
         self.lbl_current_file = QLabel("(未加载)")
         self.lbl_current_file.setStyleSheet("color: #f1f5f9; font-weight: bold; font-size: 12px;")
@@ -133,27 +156,26 @@ class ControlActionPanel(QFrame):
         self.lbl_file_dim.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px;")
         file_grid.addWidget(self.lbl_file_dim, 1, 1)
 
+        # ---- 报告抬头信息 (直接写入 PDF 报告首页与单工件详情页) ----
         file_grid.addWidget(_mk_key("产品名称:"), 2, 0)
-        self.edit_product_name = QLineEdit()
-        self.edit_product_name.setPlaceholderText("留空默认文件夹/图片名")
-        self.edit_product_name.setStyleSheet("""
-            QLineEdit {
-                background-color: #0b1120;
-                color: #f1f5f9;
-                border: 1px solid #334155;
-                border-radius: 4px;
-                font-size: 12px;
-                padding: 3px 6px;
-            }
-            QLineEdit:hover {
-                border: 1px solid #475569;
-            }
-            QLineEdit:focus {
-                border: 1px solid #38bdf8;
-                background-color: #0f172a;
-            }
-        """)
+        self.edit_product_name = _mk_input("留空默认文件夹/图片名")
+        self.edit_product_name.setToolTip("产品名称：写入 PDF 报告首页与每个工件详情页的【产品名称】栏；留空则自动取文件夹名/图片名")
         file_grid.addWidget(self.edit_product_name, 2, 1)
+
+        file_grid.addWidget(_mk_key("客户名称:"), 3, 0)
+        self.edit_customer_name = _mk_input("选填，如：XX 电子科技有限公司")
+        self.edit_customer_name.setToolTip("客户名称：仅写入 PDF 报告首页【客户名称】栏；留空打印为 /")
+        file_grid.addWidget(self.edit_customer_name, 3, 1)
+
+        file_grid.addWidget(_mk_key("批次号:"), 4, 0)
+        self.edit_batch_no = _mk_input("选填，如：20261201-A")
+        self.edit_batch_no.setToolTip("批次号：写入 PDF 报告首页与每个工件详情页的【批次号】栏；留空打印为 /")
+        file_grid.addWidget(self.edit_batch_no, 4, 1)
+
+        file_grid.addWidget(_mk_key("产品编号:"), 5, 0)
+        self.edit_product_no = _mk_input("选填，如：PN-BGA-001")
+        self.edit_product_no.setToolTip("产品编号：写入 PDF 报告首页与每个工件详情页的【产品编号】栏；留空打印为 /")
+        file_grid.addWidget(self.edit_product_no, 5, 1)
 
         card_image_layout.addWidget(file_card)
 
@@ -295,6 +317,40 @@ class ControlActionPanel(QFrame):
     def get_product_name(self) -> str:
         """获取用户在左侧输入的产品名称（去除首尾空白）"""
         return self.edit_product_name.text().strip()
+
+    def get_customer_name(self) -> str:
+        """获取客户名称（写入 PDF 首页客户名称栏）"""
+        return self.edit_customer_name.text().strip()
+
+    def get_batch_no(self) -> str:
+        """获取批次号（写入 PDF 首页与工件详情页批次号栏）"""
+        return self.edit_batch_no.text().strip()
+
+    def get_product_no(self) -> str:
+        """获取产品编号（写入 PDF 首页与工件详情页产品编号栏）"""
+        return self.edit_product_no.text().strip()
+
+    def get_report_meta(self) -> dict:
+        """一次性取出报告抬头四项信息"""
+        return {
+            "product_name": self.get_product_name(),
+            "customer_name": self.get_customer_name(),
+            "batch_no": self.get_batch_no(),
+            "product_no": self.get_product_no(),
+        }
+
+    def set_report_meta(self, meta: dict):
+        """回填报告抬头信息（打开工程包时恢复）"""
+        if not meta:
+            return
+        if "product_name" in meta:
+            self.edit_product_name.setText(str(meta.get("product_name") or ""))
+        if "customer_name" in meta:
+            self.edit_customer_name.setText(str(meta.get("customer_name") or ""))
+        if "batch_no" in meta:
+            self.edit_batch_no.setText(str(meta.get("batch_no") or ""))
+        if "product_no" in meta:
+            self.edit_product_no.setText(str(meta.get("product_no") or ""))
 
     def show_crop_actions(self, show: bool):
         if show:
