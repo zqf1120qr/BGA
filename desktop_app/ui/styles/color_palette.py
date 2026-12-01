@@ -3,12 +3,13 @@
 X射线智能工业质检工作站 - 工业级高对比色彩管理体系 (Defect Color Palette)
 -----------------------------------------------------------------------
 统一规范视口图元、明细表格、参数控制面板、结果卡片及悬停微探针的语义色彩：
-1. 正常焊球 (PASS): 极细翠绿色 (#10b981)
-2. 空洞缺陷 (Voiding): 高穿透荧光亮品红 (#ff2a85)
-3. 桥连短路 (Bridging): 警戒纯正鲜红 (#ef4444)
-4. 虚焊少锡 (Insufficient): 高饱和亮金黄 (#f59e0b)
-5. 目标定位与双击聚焦 (Focus Target): 激光电光青 (#00f2fe)
-6. 识别置信度 (Confidence): 科技天蓝 (#38bdf8)
+1. 正常焊球 (PASS): 翠绿色 (#10b981)
+2. 空洞超标 (Void NG): 纯正亮黄 (#ffd000) / 未超标微气泡: 电光青 (#00f2fe)
+3. 桥连短路 (Bridging): 警戒鲜红 (#dc2626)
+4. 虚焊少锡 (Insufficient): 荧光洋红 (#ff00b8)
+5. 人工复核合格: 电光青蓝 (#06b6d4)
+6. 目标定位与双击聚焦 (Focus Target): 激光亮红 (#ff1744)
+7. 识别置信度 (Confidence): 翠绿 (#10b981)
 """
 from __future__ import annotations
 
@@ -32,9 +33,10 @@ class DefectColors:
     BRIDGE_NG_HEX = "#dc2626"
     BRIDGE_NG_COLOR = QColor(220, 38, 38)
 
-    # 4. 虚焊少锡缺陷 (Insufficient Solder) - 高对比电光紫罗兰 (与空洞黄色彻底区分)
-    INSUFF_NG_HEX = "#a855f7"
-    INSUFF_NG_COLOR = QColor(168, 85, 247)
+    # 4. 虚焊少锡缺陷 (Insufficient Solder) - 高对比荧光洋红 (#ff00b8)
+    #    灰度 X-Ray 底图上饱和度最高、与 空洞亮黄 / 桥连鲜红 / 焊点翠绿 / 气泡电光青 均有明显色相差异
+    INSUFF_NG_HEX = "#ff00b8"
+    INSUFF_NG_COLOR = QColor(255, 0, 184)
 
     # 5. 焊球识别置信度 (Confidence) - 统一使用与焊球一致的翠绿色
     CONF_HEX = "#10b981"

@@ -106,7 +106,7 @@ class SolderBallGraphicsItem(QGraphicsItem):
         if is_ignored:
             # 软件误检 (非焊点/干扰)：极淡灰色虚线，提示已排除且不入报告
             pen_color = QColor(148, 163, 184, 95 if not self.is_hovered else 180)
-            pen_width = 1.1 if not self.is_hovered else 1.8
+            pen_width = 1.5 if not self.is_hovered else 2.3
         elif is_reviewed_pass:
             # 人工复核合格 (排除误检)：专属电光青蓝轮廓 (#06b6d4)
             pen_color = QColor(
@@ -115,21 +115,21 @@ class SolderBallGraphicsItem(QGraphicsItem):
                 DefectColors.REVIEW_PASS_COLOR.blue(),
                 min(255, alpha_int + 30)
             )
-            pen_width = 1.6 if not self.is_hovered else 2.4
+            pen_width = 2.2 if not self.is_hovered else 3.0
         elif self.record.final_is_ng:
             if self.record.is_bridge:
                 pen_color = QColor(DefectColors.BRIDGE_NG_COLOR.red(), DefectColors.BRIDGE_NG_COLOR.green(), DefectColors.BRIDGE_NG_COLOR.blue(), min(255, alpha_int + 40))  # 桥连短路：警戒鲜红
             elif self.record.is_void_ng:
                 pen_color = QColor(DefectColors.VOID_NG_COLOR.red(), DefectColors.VOID_NG_COLOR.green(), DefectColors.VOID_NG_COLOR.blue(), min(255, alpha_int + 40))      # 空洞超标：亮品红
             elif self.record.is_insufficient:
-                pen_color = QColor(DefectColors.INSUFF_NG_COLOR.red(), DefectColors.INSUFF_NG_COLOR.green(), DefectColors.INSUFF_NG_COLOR.blue(), min(255, alpha_int + 40))  # 虚焊少锡：高亮金黄
+                pen_color = QColor(DefectColors.INSUFF_NG_COLOR.red(), DefectColors.INSUFF_NG_COLOR.green(), DefectColors.INSUFF_NG_COLOR.blue(), min(255, alpha_int + 40))  # 虚焊少锡：荧光洋红
             else:
                 pen_color = QColor(DefectColors.VOID_NG_COLOR.red(), DefectColors.VOID_NG_COLOR.green(), DefectColors.VOID_NG_COLOR.blue(), alpha_int)
-            pen_width = 1.8 if not self.is_hovered else 2.6
+            pen_width = 2.6 if not self.is_hovered else 3.4
         else:
             # 合格正常焊球：极细半透明翠绿色 (低遮挡细轮廓)
             pen_color = QColor(DefectColors.NORMAL_COLOR.red(), DefectColors.NORMAL_COLOR.green(), DefectColors.NORMAL_COLOR.blue(), int(alpha_int * 0.75))
-            pen_width = 1.0 if not self.is_hovered else 2.0
+            pen_width = 1.3 if not self.is_hovered else 2.6
 
 
         # 双击/单击表格定位选中：高饱和激光亮红 (#ff1744) 双层准星雷达复合靶心
@@ -193,7 +193,7 @@ class SolderBallGraphicsItem(QGraphicsItem):
                 vr = float(vc.get("radius", 1.0))
                 if is_reviewed_pass and self.record.is_void_ng:
                     # 原本超标但已被人工复核为合格：柔和淡青色，消除警示感
-                    v_pen = QPen(DefectColors.REVIEW_PASS_COLOR, 1.2, Qt.PenStyle.DashLine)
+                    v_pen = QPen(DefectColors.REVIEW_PASS_COLOR, 1.6, Qt.PenStyle.DashLine)
                     v_brush = QBrush(QColor(
                         DefectColors.REVIEW_PASS_COLOR.red(),
                         DefectColors.REVIEW_PASS_COLOR.green(),
@@ -201,8 +201,8 @@ class SolderBallGraphicsItem(QGraphicsItem):
                         int(alpha_int * 0.18)
                     ))
                 elif self.record.is_void_ng:
-                    # 超标空洞 (NG)：亮橙色 + 微加粗 1.8px + 适度轻微透明填充
-                    v_pen = QPen(DefectColors.VOID_NG_COLOR, 1.8)
+                    # 超标空洞 (NG)：亮橙色 + 加粗 2.4px + 适度轻微透明填充
+                    v_pen = QPen(DefectColors.VOID_NG_COLOR, 2.4)
                     v_brush = QBrush(QColor(
                         DefectColors.VOID_NG_COLOR.red(),
                         DefectColors.VOID_NG_COLOR.green(),
@@ -210,8 +210,8 @@ class SolderBallGraphicsItem(QGraphicsItem):
                         int(alpha_int * 0.25)
                     ))
                 else:
-                    # 正常微孔 (PASS)：电光青细线 1.0px + 轻微透明填充
-                    v_pen = QPen(DefectColors.VOID_NORMAL_COLOR, 1.0)
+                    # 正常微孔 (PASS)：电光青细线 1.3px + 轻微透明填充
+                    v_pen = QPen(DefectColors.VOID_NORMAL_COLOR, 1.3)
                     v_brush = QBrush(QColor(
                         DefectColors.VOID_NORMAL_COLOR.red(),
                         DefectColors.VOID_NORMAL_COLOR.green(),
@@ -225,7 +225,7 @@ class SolderBallGraphicsItem(QGraphicsItem):
         # 6. 悬停状态下高亮焊球外环发光圈
         if self.is_hovered:
             glow_col = DefectColors.REVIEW_PASS_COLOR if is_reviewed_pass else DefectColors.CONF_COLOR
-            glow_pen = QPen(glow_col, 2.2, Qt.PenStyle.SolidLine)
+            glow_pen = QPen(glow_col, 2.8, Qt.PenStyle.SolidLine)
             painter.setPen(glow_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(

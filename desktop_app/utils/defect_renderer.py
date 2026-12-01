@@ -41,8 +41,8 @@ class DefectColors:
     BRIDGE_NG_COLOR = QColor(220, 38, 38)
     # 高明度纯正亮黄色：空洞超标 (#ffd000)，在灰度底图上与红色反差极大
     VOID_NG_COLOR = QColor(255, 208, 0)
-    # 高对比电光紫罗兰：虚焊少锡 (#a855f7)
-    INSUFF_NG_COLOR = QColor(168, 85, 247)
+    # 高对比荧光洋红：虚焊少锡 (#ff00b8)
+    INSUFF_NG_COLOR = QColor(255, 0, 184)
     # 电光青蓝：人工复核合格 (#06b6d4)
     REVIEW_PASS_COLOR = QColor(6, 182, 212)
     # 翠绿：正常焊点 (#10b981)
@@ -231,7 +231,7 @@ def render_defect_only_preview(
     # 高对比色彩体系
     col_bridge = DefectColors.BRIDGE_NG_COLOR     # 纯正警戒鲜红 (#dc2626)
     col_void = DefectColors.VOID_NG_COLOR         # 纯正高亮明黄 (#ffd000)
-    col_insuff = DefectColors.INSUFF_NG_COLOR     # 高对比电光紫 (#a855f7)
+    col_insuff = DefectColors.INSUFF_NG_COLOR     # 高对比荧光洋红 (#ff00b8)
     col_review = DefectColors.REVIEW_PASS_COLOR   # 电光青蓝 (#06b6d4)
 
     has_defects = False

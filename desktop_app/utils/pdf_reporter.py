@@ -28,6 +28,7 @@ import os
 from typing import Any, Dict, List, Optional
 
 from desktop_app.core.inspection_manager import SolderBallRecord
+from desktop_app.ui.styles.color_palette import DefectColors
 from desktop_app.utils.defect_renderer import render_defect_only_preview
 
 FONT_NAME = "Helvetica"
@@ -654,14 +655,14 @@ def _build_single_item_flowables(
     # 4. 统计数据色彩映射 (无论是否为 0，数据文字颜色均严格对应图例颜色):
     # 1. 空洞超标 -> 琥珀金黄 '#d97706' (图例 ● 空洞超标)
     # 2. 桥连短路 -> 红色 '#dc2626' (图例 ● 桥连短路)
-    # 3. 虚焊少锡 -> 紫色 '#9333ea' (图例 ● 虚焊少锡)
+    # 3. 虚焊少锡 -> 荧光洋红 '#ff00b8' (图例 ● 虚焊少锡，与视口标注同色)
     col_v = "#d97706"
     col_b = "#dc2626"
-    col_i = "#9333ea"
+    col_i = DefectColors.INSUFF_NG_HEX
 
     col_f_v = "#d97706"
     col_f_b = "#dc2626"
-    col_f_i = "#9333ea"
+    col_f_i = DefectColors.INSUFF_NG_HEX
 
     col_w4 = [4.5 * cm, 4.5 * cm, 4.5 * cm, 4.5 * cm]
     def _th_w(t): return Paragraph(f"<font color='#ffffff'><b>{t}</b></font>", styles["header_white"])
@@ -753,7 +754,7 @@ def _build_single_item_flowables(
                 [
                     Paragraph("<font color='#d97706'><b>●</b></font> 空洞超标", styles["cell"]),
                     Paragraph("<font color='#dc2626'><b>●</b></font> 桥连短路", styles["cell"]),
-                    Paragraph("<font color='#9333ea'><b>●</b></font> 虚焊少锡", styles["cell"]),
+                    Paragraph(f"<font color='{DefectColors.INSUFF_NG_HEX}'><b>●</b></font> 虚焊少锡", styles["cell"]),
                     Paragraph("<font color='#0891b2'><b>●</b></font> 人工排除", styles["cell"]),
                     Paragraph("<font color='#10b981'><b>○</b></font> 正常合格(底图零遮挡)", styles["cell"]),
                 ]

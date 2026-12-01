@@ -10,7 +10,7 @@
    - 正常焊点：极细翠绿 (#10b981)
    - 空洞超标：高亮明黄 (#ffd000) + 内部气泡填充
    - 桥连短路：纯正大红 (#dc2626) + 虚线 ROI 框与球对指示
-   - 少锡虚焊：电光紫罗兰 (#a855f7) + 缩减同心虚环
+   - 少锡虚焊：荧光洋红 (#ff00b8) + 缩减同心虚环
    - 工艺微气泡：极细电光青 (#00f2fe)
 3. 智能防碰撞微型标牌体系：
    - 4-Way 自动探测避让，紧贴对象边缘；
@@ -251,7 +251,7 @@ def render_client_style_inspection_image(
     col_void_ng = DefectColors.VOID_NG_COLOR        # 纯明黄 (#ffd000)
     col_void_normal = DefectColors.VOID_NORMAL_COLOR# 微气泡青 (#00f2fe)
     col_bridge_ng = DefectColors.BRIDGE_NG_COLOR    # 警戒鲜红 (#dc2626)
-    col_insuff_ng = DefectColors.INSUFF_NG_COLOR    # 电光紫罗兰 (#a855f7)
+    col_insuff_ng = DefectColors.INSUFF_NG_COLOR    # 荧光洋红 (#ff00b8)
     col_review = DefectColors.REVIEW_PASS_COLOR      # 复核青蓝 (#06b6d4)
 
     pen_thick = max(1.8, 2.3 * scale)
@@ -652,7 +652,7 @@ def _render_top_hud_banner(
             ("焊球", str(len(records)), QColor(16, 185, 129)),
             ("空洞NG", str(void_ng_count), QColor(255, 208, 0) if void_ng_count > 0 else QColor(148, 163, 184)),
             ("桥连", str(bridge_count), QColor(220, 38, 38) if bridge_count > 0 else QColor(148, 163, 184)),
-            ("少锡", str(insuff_count), QColor(168, 85, 247) if insuff_count > 0 else QColor(148, 163, 184)),
+            ("少锡", str(insuff_count), DefectColors.INSUFF_NG_COLOR if insuff_count > 0 else QColor(148, 163, 184)),
         ]
         if elapsed_ms > 0:
             chips.append(("耗时", f"{elapsed_ms:.0f}ms", QColor(148, 163, 184)))
@@ -713,7 +713,7 @@ def _render_top_hud_banner(
 
         if elapsed_ms > 0:
             _draw_metric_pill("耗时", f"{elapsed_ms:.0f}ms", QColor(148, 163, 184))
-        _draw_metric_pill("少锡", str(insuff_count), QColor(168, 85, 247) if insuff_count > 0 else QColor(148, 163, 184))
+        _draw_metric_pill("少锡", str(insuff_count), DefectColors.INSUFF_NG_COLOR if insuff_count > 0 else QColor(148, 163, 184))
         _draw_metric_pill("桥连", str(bridge_count), QColor(220, 38, 38) if bridge_count > 0 else QColor(148, 163, 184))
         _draw_metric_pill("空洞NG", str(void_ng_count), QColor(255, 208, 0) if void_ng_count > 0 else QColor(148, 163, 184))
         _draw_metric_pill("焊球", str(len(records)), QColor(16, 185, 129))
@@ -767,7 +767,7 @@ def _render_bottom_legend(
         ("● 正常焊点 (PASS)", QColor(16, 185, 129)),
         ("● 空洞超标 (NG)", QColor(255, 208, 0)),
         ("■ 桥连短路 (NG)", QColor(220, 38, 38)),
-        ("◎ 少锡虚焊 (NG)", QColor(168, 85, 247)),
+        ("◎ 少锡虚焊 (NG)", DefectColors.INSUFF_NG_COLOR),
         ("○ 工艺微气泡", QColor(0, 242, 254)),
     ]
 

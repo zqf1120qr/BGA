@@ -413,7 +413,7 @@ class ParamPanel(QFrame):
         grid.addWidget(self.slider_void, 1, 1)
         grid.addWidget(self.spin_void, 1, 2)
 
-        # C. 虚焊少锡缺少比例 (Insufficient Solder) - 高对比电光紫，左右加减步进器
+        # C. 虚焊少锡缺少比例 (Insufficient Solder) - 高对比荧光洋红，左右加减步进器
         lbl_insuff_title = QLabel("虚焊少锡缺少比例:")
         lbl_insuff_title.setStyleSheet("color: #cbd5e1; font-size: 12px;")
         lbl_insuff_title.setToolTip(

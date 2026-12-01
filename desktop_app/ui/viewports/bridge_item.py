@@ -50,7 +50,7 @@ class BridgeDefectGraphicsItem(QGraphicsItem):
         self.setZValue(8.0)  # 置于焊球(10.0)下方，确保焊球悬停优先级
 
         bx, by, bw, bh = self.roi_box
-        self._bounding_rect = QRectF(bx - 3, by - 3, bw + 6, bh + 6)
+        self._bounding_rect = QRectF(bx - 7, by - 7, bw + 14, bh + 14)
 
     def boundingRect(self) -> QRectF:
         return self._bounding_rect
@@ -87,15 +87,15 @@ class BridgeDefectGraphicsItem(QGraphicsItem):
         alpha_int = int(self.alpha_factor * 255)
         if is_ignored:
             pen_color = QColor(148, 163, 184, 95 if not self.is_hovered else 180)
-            pen_width = 1.1 if not self.is_hovered else 1.8
+            pen_width = 1.5 if not self.is_hovered else 2.3
         elif is_reviewed_pass:
             base_col = DefectColors.REVIEW_PASS_COLOR
             pen_color = QColor(base_col.red(), base_col.green(), base_col.blue(), min(255, alpha_int + 30))
-            pen_width = 1.6 if not self.is_hovered else 2.2
+            pen_width = 2.2 if not self.is_hovered else 3.0
         else:
             base_col = DefectColors.BRIDGE_NG_COLOR
             pen_color = QColor(base_col.red(), base_col.green(), base_col.blue(), min(255, alpha_int + 40)) if self.is_hovered else QColor(base_col.red(), base_col.green(), base_col.blue(), alpha_int)
-            pen_width = 2.4 if self.is_hovered else 1.8
+            pen_width = 3.4 if self.is_hovered else 2.6
 
         painter.setPen(QPen(pen_color, pen_width, Qt.PenStyle.DashLine))
         painter.setBrush(Qt.BrushStyle.NoBrush)  # 严格 0 填充
@@ -112,7 +112,7 @@ class BridgeDefectGraphicsItem(QGraphicsItem):
         small_ball = self.bridge_data.get("small_ball")
         if small_ball and len(small_ball) >= 3:
             sx, sy, sr = small_ball
-            painter.setPen(QPen(pen_color, 1.5, Qt.PenStyle.SolidLine))
+            painter.setPen(QPen(pen_color, 2.0, Qt.PenStyle.SolidLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QPointF(sx, sy), sr, sr)
 
