@@ -157,23 +157,24 @@ class ControlActionPanel(QFrame):
         file_grid.addWidget(self.lbl_file_dim, 1, 1)
 
         # ---- 报告抬头信息 (直接写入 PDF 报告首页与单工件详情页) ----
-        file_grid.addWidget(_mk_key("产品名称:"), 2, 0)
+        # 排列顺序：客户名称 -> 产品名称 -> 批次号 -> 产品编号
+        file_grid.addWidget(_mk_key("客户名称:"), 2, 0)
+        self.edit_customer_name = _mk_input("如：XX 电子科技有限公司")
+        self.edit_customer_name.setToolTip("客户名称：仅写入 PDF 报告首页【客户名称】栏；留空打印为 /")
+        file_grid.addWidget(self.edit_customer_name, 2, 1)
+
+        file_grid.addWidget(_mk_key("产品名称:"), 3, 0)
         self.edit_product_name = _mk_input("留空默认文件夹/图片名")
         self.edit_product_name.setToolTip("产品名称：写入 PDF 报告首页与每个工件详情页的【产品名称】栏；留空则自动取文件夹名/图片名")
-        file_grid.addWidget(self.edit_product_name, 2, 1)
-
-        file_grid.addWidget(_mk_key("客户名称:"), 3, 0)
-        self.edit_customer_name = _mk_input("选填，如：XX 电子科技有限公司")
-        self.edit_customer_name.setToolTip("客户名称：仅写入 PDF 报告首页【客户名称】栏；留空打印为 /")
-        file_grid.addWidget(self.edit_customer_name, 3, 1)
+        file_grid.addWidget(self.edit_product_name, 3, 1)
 
         file_grid.addWidget(_mk_key("批次号:"), 4, 0)
-        self.edit_batch_no = _mk_input("选填，如：20261201-A")
+        self.edit_batch_no = _mk_input("如：20261201-A")
         self.edit_batch_no.setToolTip("批次号：写入 PDF 报告首页与每个工件详情页的【批次号】栏；留空打印为 /")
         file_grid.addWidget(self.edit_batch_no, 4, 1)
 
         file_grid.addWidget(_mk_key("产品编号:"), 5, 0)
-        self.edit_product_no = _mk_input("选填，如：PN-BGA-001")
+        self.edit_product_no = _mk_input("如：PN-BGA-001")
         self.edit_product_no.setToolTip("产品编号：写入 PDF 报告首页与每个工件详情页的【产品编号】栏；留空打印为 /")
         file_grid.addWidget(self.edit_product_no, 5, 1)
 
