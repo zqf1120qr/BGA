@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -484,7 +485,15 @@ class MainWindow(QMainWindow):
         self.original_cv_mat: np.ndarray | None = None
         self.active_cv_mat: np.ndarray | None = None
         self.is_image_cropped: bool = False
-        self.crop_temp_map: dict[str, str] = {}
+
+        # ---- ROI 裁剪状态 (全部以【原图坐标系】记录，按 slot_id 隔离) ----
+        # slot_crop_rects: slot_id -> (x1, y1, x2, y2) 原图坐标系裁剪框
+        # slot_crop_sizes: slot_id -> (原图宽, 原图高)，用于校验"整批统一裁剪"只作用于同尺寸图像
+        self.slot_crop_rects: dict[str, tuple[int, int, int, int]] = {}
+        self.slot_crop_sizes: dict[str, tuple[int, int]] = {}
+        # 裁剪缓存文件 -> 原始图像路径 (仅用于状态栏/报告显示原始文件名)
+        self.crop_file_to_orig: dict[str, str] = {}
+        self.crop_cache_dir: str = ""
         self.batch_files: list[str] = []
         self.batch_slots: list[str] = []
         self.batch_results: dict[str, dict] = {}
@@ -677,6 +686,7 @@ class MainWindow(QMainWindow):
             print(f"[WARN] 记忆保存窗口状态失败: {e}")
 
         self._cleanup_project_work_dir()
+        self._cleanup_crop_cache()
         if hasattr(self, "resizer") and self.resizer:
             self.resizer.cleanup()
         super().closeEvent(event)
@@ -1216,7 +1226,7 @@ class MainWindow(QMainWindow):
         self.batch_slots = [new_slot_id()]
         self.batch_results.clear()
         self.batch_review_overrides.clear()
-        self.crop_temp_map.clear()
+        self._cleanup_crop_cache()
         self.is_image_cropped = False
         self.current_batch_index = 0
         self.thumbnail_bar.clear()
@@ -1258,7 +1268,7 @@ class MainWindow(QMainWindow):
         self.batch_results.clear()
         self.batch_review_overrides.clear()
 
-        self.crop_temp_map.clear()
+        self._cleanup_crop_cache()
         self.is_image_cropped = False
         self.thumbnail_bar.show()
         self.thumbnail_bar.load_images(self.batch_files)
@@ -1369,6 +1379,26 @@ class MainWindow(QMainWindow):
             "product_no": self.panel_control.get_product_no() if hasattr(self, "panel_control") else "",
         }
 
+    def _collect_cropped_mats(self) -> dict:
+        """收集所有已裁剪槽位的裁剪后图像矩阵，供工程归档写入（保证结果坐标与图像几何一致）"""
+        mats: dict[str, np.ndarray] = {}
+        for idx, sid in enumerate(self.batch_slots):
+            rect = self._crop_rect_of_slot(sid)
+            if not rect or idx >= len(self.batch_files):
+                continue
+            fp = self.batch_files[idx]
+            if idx == self.current_batch_index and self.is_image_cropped and self.active_cv_mat is not None:
+                mats[sid] = self.active_cv_mat
+                continue
+            orig = load_image_unicode(fp)
+            if orig is None:
+                continue
+            h, w = orig.shape[:2]
+            if self._crop_rect_fit_image(sid, w, h) is None:
+                continue
+            mats[sid] = crop_image_rect(orig, rect)
+        return mats
+
     def save_project(self, save_as: bool = False) -> bool:
         """保存当前批次全部原图、检测结果、人工复核与报告版本为自包含 .bga 工程文件"""
         if not self.batch_files:
@@ -1416,6 +1446,7 @@ class MainWindow(QMainWindow):
                 batch_review_overrides=self.batch_review_overrides,
                 project_state=project_state,
                 config_snapshot=self._build_config_snapshot(),
+                cropped_mats=self._collect_cropped_mats(),
                 active_cropped_mat=self.active_cv_mat if self.is_image_cropped else None,
                 active_cropped_slot_id=self._current_slot_id() if self.is_image_cropped else "",
                 active_cropped_path=self.current_img_path if self.is_image_cropped else "",
@@ -1445,7 +1476,7 @@ class MainWindow(QMainWindow):
         self._cleanup_project_work_dir()
         self.project_work_dir = loaded["work_dir"]
         self.current_project_path = archive_path
-        self.crop_temp_map.clear()
+        self._cleanup_crop_cache()
         self.is_image_cropped = False
 
         pstate = loaded["project_state"]
@@ -1503,7 +1534,7 @@ class MainWindow(QMainWindow):
         """右键菜单：仅对单张板卡执行局部复测"""
         if not (0 <= index < len(self.batch_files)):
             return
-        target_path = self.batch_files[index]
+        target_path = self._input_path_for_index(index)
         sid = self.batch_slots[index]
         self.navigate_to_image(index)
         self.pending_retest_slots.add(sid)
@@ -1525,9 +1556,11 @@ class MainWindow(QMainWindow):
         if not new_path or not os.path.isfile(new_path):
             return
 
-        # 清理旧槽位的结果与人工复核记录，并分配全新槽位 ID，彻底杜绝同名/同路径文件串台
+        # 清理旧槽位的结果与人工复核记录（含裁剪记录），并分配全新槽位 ID，彻底杜绝同名/同路径文件串台
         self.batch_results.pop(old_sid, None)
         self.batch_review_overrides.pop(old_sid, None)
+        self.slot_crop_rects.pop(old_sid, None)
+        self.slot_crop_sizes.pop(old_sid, None)
         self.pending_retest_slots.discard(old_sid)
 
         new_sid = new_slot_id()
@@ -1576,6 +1609,8 @@ class MainWindow(QMainWindow):
         sid = self.batch_slots.pop(index)
         self.batch_results.pop(sid, None)
         self.batch_review_overrides.pop(sid, None)
+        self.slot_crop_rects.pop(sid, None)
+        self.slot_crop_sizes.pop(sid, None)
         self.pending_retest_slots.discard(sid)
 
         if self.report_version > 0:
@@ -1620,7 +1655,7 @@ class MainWindow(QMainWindow):
         self.batch_slots.clear()
         self.batch_results.clear()
         self.batch_review_overrides.clear()
-        self.crop_temp_map.clear()
+        self._cleanup_crop_cache()
         self.pending_retest_slots.clear()
         self.retest_notes.clear()
         self.report_history.clear()
@@ -1677,7 +1712,11 @@ class MainWindow(QMainWindow):
             self.pending_retest_slots.add(sid)
             self.thumbnail_bar.set_item_status(idx, "RETEST")
         self._refresh_project_status_badge()
-        self._run_inspection_queue([p[1] for p in ng_pairs], slot_ids=[p[2] for p in ng_pairs], start_index=ng_pairs[0][0])
+        self._run_inspection_queue(
+            [self._input_path_for_index(p[0]) for p in ng_pairs],
+            slot_ids=[p[2] for p in ng_pairs],
+            start_index=ng_pairs[0][0],
+        )
 
     def _handle_batch_replace_images(self):
         """选择返修图像文件夹，按文件名自动匹配替换当前批次对应板卡并设为待复测"""
@@ -1722,6 +1761,8 @@ class MainWindow(QMainWindow):
             old_sid = self.batch_slots[idx]
             self.batch_results.pop(old_sid, None)
             self.batch_review_overrides.pop(old_sid, None)
+            self.slot_crop_rects.pop(old_sid, None)
+            self.slot_crop_sizes.pop(old_sid, None)
             self.pending_retest_slots.discard(old_sid)
 
             new_sid = new_slot_id()
@@ -1741,31 +1782,62 @@ class MainWindow(QMainWindow):
         )
 
     def navigate_to_image(self, index: int, during_inspection: bool = False):
-        """平滑切换至指定序号的工件图像及检测结果"""
+        """平滑切换至指定序号的工件图像及检测结果（自动套用该板卡已登记的裁剪区域）"""
         if index < 0 or index >= len(self.batch_files):
             return
+
+        prev_index = self.current_batch_index
+        prev_path = self.current_img_path
+        same_slot = (
+            prev_index == index
+            and prev_path
+            and _same_file_path(prev_path, self.batch_files[index])
+            and self.original_cv_mat is not None
+        )
 
         self.current_batch_index = index
         target_path = self.batch_files[index]
         self.current_img_path = target_path
-        self.is_image_cropped = False
+        cur_sid = self.batch_slots[index] if index < len(self.batch_slots) else ""
 
-        mat = load_image_unicode(target_path)
-        if mat is None:
-            return
-        self.original_cv_mat = mat.copy()
-        self.active_cv_mat = mat.copy()
+        if same_slot:
+            # 同一张图（例如质检开始时自动跟随到当前正在质检的板卡）：
+            # 不重新解码、不重设底图，避免裁剪状态被冲掉、也避免标注被清空后闪一下
+            mat = self.original_cv_mat
+        else:
+            mat = load_image_unicode(target_path)
+            if mat is None:
+                return
+            self.original_cv_mat = mat.copy()
+            self.active_cv_mat = mat.copy()
 
+        # 套用该槽位登记的裁剪框（裁剪框以原图坐标系存储）
         h, w = mat.shape[:2]
-        self.panel_control.set_current_filename(os.path.basename(target_path), width=w, height=h)
-        self.panel_control.btn_reset_img.hide()
+        crop_rect = self._crop_rect_fit_image(cur_sid, w, h)
+        if crop_rect:
+            self.active_cv_mat = crop_image_rect(self.original_cv_mat, crop_rect)
+            self.is_image_cropped = True
+            ch, cw = self.active_cv_mat.shape[:2]
+        else:
+            self.active_cv_mat = self.original_cv_mat.copy()
+            self.is_image_cropped = False
+            cw, ch = w, h
+
+        if self.is_image_cropped:
+            self.panel_control.set_current_filename(
+                f"{os.path.basename(target_path)} (已裁剪)", width=cw, height=ch
+            )
+            self.panel_control.btn_reset_img.show()
+        else:
+            self.panel_control.set_current_filename(os.path.basename(target_path), width=w, height=h)
+            self.panel_control.btn_reset_img.hide()
         self.panel_control.show_crop_actions(False)
 
         # 设置底图 (Canvas 会自动触发 fit_in_view，无滚动条舒展全屏)
-        self.canvas.set_image_mat(self.active_cv_mat)
+        if not same_slot:
+            self.canvas.set_image_mat(self.active_cv_mat)
 
         # 判断该图像槽位是否已有检测结果（严格按 slot_id 匹配，彻底隔离同名/同路径文件）
-        cur_sid = self.batch_slots[index] if index < len(self.batch_slots) else ""
         matched_result = self.batch_results.get(cur_sid)
 
         if matched_result is not None:
@@ -1893,6 +1965,169 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_status_msg.setText("所有焊点与缺陷标注均已处于显示状态")
 
+    # ==============================================================
+    # ========== 🌟 [ROI 裁剪状态管理 (按 slot 隔离 + 原图坐标系)] =========
+    # ==============================================================
+    def _ensure_crop_cache_dir(self) -> str:
+        """惰性创建本次会话的裁剪临时目录 (会话结束/切换批次时整体清理)"""
+        if not self.crop_cache_dir or not os.path.isdir(self.crop_cache_dir):
+            base = os.path.join(tempfile.gettempdir(), f"bga_crop_{os.getpid()}")
+            os.makedirs(base, exist_ok=True)
+            self.crop_cache_dir = base
+        return self.crop_cache_dir
+
+    def _cleanup_crop_cache(self):
+        """清理裁剪缓存目录与全部裁剪状态"""
+        self._reset_crop_state()
+        if self.crop_cache_dir and os.path.isdir(self.crop_cache_dir):
+            try:
+                shutil.rmtree(self.crop_cache_dir, ignore_errors=True)
+            except Exception:
+                pass
+        self.crop_cache_dir = ""
+
+    def _reset_crop_state(self):
+        """清空所有槽位的裁剪记录 (切换单图/目录/工程/清空批次时调用)"""
+        self.slot_crop_rects.clear()
+        self.slot_crop_sizes.clear()
+        self.crop_file_to_orig.clear()
+        self.is_image_cropped = False
+
+    def _crop_rect_of_slot(self, slot_id: str) -> tuple[int, int, int, int] | None:
+        if not slot_id:
+            return None
+        rect = self.slot_crop_rects.get(slot_id)
+        if not rect:
+            return None
+        return tuple(int(v) for v in rect)
+
+    def _crop_rect_fit_image(self, slot_id: str, img_w: int, img_h: int) -> tuple[int, int, int, int] | None:
+        """取出该槽位的裁剪框；若图像尺寸与记录尺寸不一致则视为不适用 (避免整批统一裁剪错切)"""
+        rect = self._crop_rect_of_slot(slot_id)
+        if not rect:
+            return None
+        ref = self.slot_crop_sizes.get(slot_id)
+        if ref and (int(ref[0]), int(ref[1])) != (int(img_w), int(img_h)):
+            return None
+        return rect
+
+    def _display_path_of(self, path: str) -> str:
+        """把裁剪缓存文件路径还原为原始图像路径 (用于状态栏与报告中的文件名)"""
+        if not path:
+            return path
+        mapped = self.crop_file_to_orig.get(path)
+        if mapped:
+            return mapped
+        norm = os.path.normcase(os.path.abspath(path))
+        for k, v in self.crop_file_to_orig.items():
+            if os.path.normcase(os.path.abspath(k)) == norm:
+                return v
+        return path
+
+    def _write_crop_file(self, slot_id: str, orig_path: str, mat: np.ndarray) -> str:
+        """把裁剪后的图像无损落盘 (供算法读取)，并返回缓存文件路径"""
+        cache_dir = self._ensure_crop_cache_dir()
+        stem = os.path.splitext(os.path.basename(orig_path))[0] or "image"
+        safe_stem = "".join(ch for ch in stem if ch not in '\\/:*?"<>|')[:48]
+        out_path = os.path.join(cache_dir, f"crop_{slot_id}_{safe_stem}.png")
+        try:
+            ok, buf = cv2.imencode(".png", mat)
+            if ok:
+                buf.tofile(out_path)
+                self.crop_file_to_orig[out_path] = orig_path
+                return out_path
+        except Exception as e:
+            print(f"[WARN] 写出裁剪缓存失败: {e}")
+        return ""
+
+    def _input_path_for_index(self, index: int) -> str:
+        """返回该槽位送入算法的实际图像路径：有裁剪则用裁剪后的无损缓存图，否则用原图"""
+        if not (0 <= index < len(self.batch_files)):
+            return ""
+        fp = self.batch_files[index]
+        sid = self.batch_slots[index] if index < len(self.batch_slots) else ""
+        rect = self._crop_rect_of_slot(sid)
+        if not rect:
+            return fp
+
+        if index == self.current_batch_index and self.original_cv_mat is not None:
+            orig = self.original_cv_mat
+        else:
+            orig = load_image_unicode(fp)
+        if orig is None:
+            return fp
+
+        h, w = orig.shape[:2]
+        if self._crop_rect_fit_image(sid, w, h) is None:
+            return fp
+
+        cropped = crop_image_rect(orig, rect)
+        cached = self._write_crop_file(sid, fp, cropped)
+        return cached or fp
+
+    def _invalidate_slot_inspection(self, slot_id: str):
+        """裁剪改变了几何尺寸，旧的检测结果与复核记录全部失效，需重新质检"""
+        if not slot_id:
+            return
+        had_result = slot_id in self.batch_results
+        self.batch_results.pop(slot_id, None)
+        self.batch_review_overrides.pop(slot_id, None)
+        self.pending_retest_slots.discard(slot_id)
+
+        idx = self._index_of_slot(slot_id)
+        if idx >= 0:
+            self.thumbnail_bar.set_item_status(idx, "pending")
+
+        if had_result:
+            self.has_unsaved_project_changes = True
+            if self.report_version > 0:
+                self.dirty_since_last_report = True
+                msg = f"重新裁剪: {os.path.basename(self.batch_files[idx]) if idx >= 0 else slot_id}"
+                if msg not in self.retest_notes:
+                    self.retest_notes.append(msg)
+            self._refresh_project_status_badge()
+
+    def _apply_crop_rect_to_slots(self, rect: tuple[int, int, int, int], ref_size: tuple[int, int], slot_ids: list[str]):
+        """把同一裁剪框登记到指定槽位 (仅对与原图同尺寸的板卡生效)"""
+        for sid in slot_ids:
+            self.slot_crop_rects[sid] = rect
+            self.slot_crop_sizes[sid] = ref_size
+            self._invalidate_slot_inspection(sid)
+
+    def _ask_crop_scope(self) -> str:
+        """批量模式下询问裁剪应用范围，返回 'single' | 'batch' | ''(取消)"""
+        remembered = str(getattr(self.config, "crop_apply_scope", "ask") or "ask").lower()
+        if remembered in ("single", "batch"):
+            return remembered
+
+        box = QMessageBox(self)
+        box.setWindowTitle("裁剪应用范围")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(
+            f"当前为批量检测队列（共 {len(self.batch_files)} 张图像）。\n"
+            "本次框选的裁剪区域要应用到哪些板卡？"
+        )
+        box.setInformativeText(
+            "应用到整批同尺寸图像：适用于同一工装/同一拍摄位置拍摄的整批 X 光片（推荐）；\n"
+            "仅裁剪当前这一张：只对正在查看的板卡生效。\n\n"
+            "注意：裁剪会改变图像几何尺寸，被裁剪板卡的旧检测结果将作废，需要重新执行质检。"
+        )
+        btn_batch = box.addButton("应用到整批同尺寸图像", QMessageBox.ButtonRole.AcceptRole)
+        btn_single = box.addButton("仅裁剪当前这一张", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        chk = QCheckBox("记住我的选择（可在参数设置中重置）")
+        box.setCheckBox(chk)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked not in (btn_batch, btn_single):
+            return ""
+        scope = "batch" if clicked == btn_batch else "single"
+        if chk.isChecked():
+            self.config.crop_apply_scope = scope
+            app_config_mgr.save()
+        return scope
+
     def _handle_enter_crop(self):
         """进入 ROI 裁剪模式前安全检查"""
         if self.active_cv_mat is None:
@@ -1903,30 +2138,128 @@ class MainWindow(QMainWindow):
         self.panel_control.show_crop_actions(True)
 
     def _handle_crop_confirmed(self, crop_rect: tuple[int, int, int, int]):
-        """执行图像裁剪"""
-        if self.original_cv_mat is None:
+        """执行图像裁剪：以原图坐标系登记到当前槽位（可选整批同尺寸），并作废旧检测结果"""
+        if self.original_cv_mat is None or self.active_cv_mat is None:
             return
-        cropped = crop_image_rect(self.original_cv_mat, crop_rect)
+
+        sid = self._current_slot_id() or "single"
+
+        # 1. 把"显示坐标系"的选框换算回"原图坐标系"（已在裁剪图上再次裁剪时做偏移叠加）
+        x1, y1, x2, y2 = (int(v) for v in crop_rect)
+        base = self._crop_rect_fit_image(sid, *self.original_cv_mat.shape[:2][::-1]) or None
+        ox, oy = (base[0], base[1]) if base else (0, 0)
+        orig_h, orig_w = self.original_cv_mat.shape[:2]
+        abs_rect = (
+            max(0, min(ox + x1, orig_w - 1)),
+            max(0, min(oy + y1, orig_h - 1)),
+            max(1, min(ox + x2, orig_w)),
+            max(1, min(oy + y2, orig_h)),
+        )
+        if abs_rect[2] - abs_rect[0] < 8 or abs_rect[3] - abs_rect[1] < 8:
+            QMessageBox.information(self, "提示", "裁剪区域过小，请重新框选")
+            return
+
+        # 2. 决定裁剪范围：单图模式只作用于本张；批量模式询问一次
+        scope = "single"
+        if len(self.batch_files) > 1:
+            scope = self._ask_crop_scope()
+            if not scope:
+                self.panel_control.show_crop_actions(False)
+                self.lbl_status_msg.setText("已取消本次裁剪")
+                return
+
+        ref_size = (orig_w, orig_h)
+        if scope == "batch":
+            target_slots = list(self.batch_slots)
+            self._apply_crop_rect_to_slots(abs_rect, ref_size, target_slots)
+        else:
+            self.slot_crop_rects[sid] = abs_rect
+            self.slot_crop_sizes[sid] = ref_size
+            self._invalidate_slot_inspection(sid)
+
+        # 3. 刷新当前视口为裁剪后的图像
+        cropped = crop_image_rect(self.original_cv_mat, abs_rect)
         self.active_cv_mat = cropped
         self.is_image_cropped = True
-        self.canvas.set_image_mat(self.active_cv_mat)
+        self.canvas.set_image_mat(cropped)
+        self._write_crop_file(sid, self.current_img_path, cropped)
+
+        # 4. 清空旧结果展示（几何尺寸已变，旧标注与统计均不可用）
+        self.session = InspectionSession()
+        self.panel_result.update_summary(self.session.get_summary_stats())
+        self.panel_defect_table.load_data([])
+
         self.panel_control.show_crop_actions(False)
         self.panel_control.btn_reset_img.show()
-        cw = crop_rect[2] - crop_rect[0]
-        ch = crop_rect[3] - crop_rect[1]
-        self.panel_control.set_current_filename(f"{os.path.basename(self.current_img_path)} (已裁剪)", width=cw, height=ch)
-        self.lbl_status_msg.setText(f"裁剪完成: {cw} × {ch} px")
+        cw, ch = abs_rect[2] - abs_rect[0], abs_rect[3] - abs_rect[1]
+        self.panel_control.set_current_filename(
+            f"{os.path.basename(self.current_img_path)} (已裁剪)", width=cw, height=ch
+        )
+
+        if scope == "batch":
+            affected = len(self.batch_slots)
+            self.lbl_status_msg.setText(
+                f"已对整批 {affected} 张图像应用统一裁剪区域 {cw} × {ch} px（尺寸不一致的板卡自动跳过），"
+                "原检测结果已作废，请重新执行质检"
+            )
+        else:
+            self.lbl_status_msg.setText(f"裁剪完成: {cw} × {ch} px（仅当前板卡），原检测结果已作废，请重新执行质检")
 
     def _reset_to_original_image(self):
-        """撤销裁剪恢复全图"""
-        if self.original_cv_mat is not None:
-            self.active_cv_mat = self.original_cv_mat.copy()
-            self.is_image_cropped = False
-            self.canvas.set_image_mat(self.active_cv_mat)
-            self.panel_control.btn_reset_img.hide()
-            h, w = self.original_cv_mat.shape[:2]
-            self.panel_control.set_current_filename(os.path.basename(self.current_img_path), width=w, height=h)
-            self.lbl_status_msg.setText("已恢复完整原始全图")
+        """撤销裁剪：恢复当前板卡（可选连同其他已裁剪板卡）为完整原始全图"""
+        if self.original_cv_mat is None:
+            return
+        sid = self._current_slot_id()
+
+        other_cropped = [s for s in self.slot_crop_rects if s != sid]
+        restore_all = False
+        if len(self.batch_files) > 1 and other_cropped:
+            box = QMessageBox(self)
+            box.setWindowTitle("恢复完整大图")
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(
+                f"当前批次中还有 {len(other_cropped)} 张板卡保留着裁剪区域。\n"
+                "请选择恢复范围："
+            )
+            box.setInformativeText(
+                "全部恢复：当前板卡 + 上述其他板卡一并恢复为完整原始全图；\n"
+                "仅恢复当前这张：其他板卡的裁剪区域保持不变。"
+            )
+            btn_all = box.addButton("全部恢复", QMessageBox.ButtonRole.AcceptRole)
+            btn_cur = box.addButton("仅恢复当前这张", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_cur)
+            box.exec()
+
+            clicked = box.clickedButton()
+            if clicked is None or clicked not in (btn_all, btn_cur):
+                return
+            restore_all = clicked == btn_all
+            if restore_all:
+                for s in other_cropped:
+                    self.slot_crop_rects.pop(s, None)
+                    self.slot_crop_sizes.pop(s, None)
+                    self._invalidate_slot_inspection(s)
+
+        self.slot_crop_rects.pop(sid, None)
+        self.slot_crop_sizes.pop(sid, None)
+        self._invalidate_slot_inspection(sid)
+
+        self.active_cv_mat = self.original_cv_mat.copy()
+        self.is_image_cropped = False
+        self.canvas.set_image_mat(self.active_cv_mat)
+        self.session = InspectionSession()
+        self.panel_result.update_summary(self.session.get_summary_stats())
+        self.panel_defect_table.load_data([])
+        self.panel_control.btn_reset_img.hide()
+        h, w = self.original_cv_mat.shape[:2]
+        self.panel_control.set_current_filename(os.path.basename(self.current_img_path), width=w, height=h)
+        if restore_all:
+            self.lbl_status_msg.setText(
+                f"已恢复当前板卡及另外 {len(other_cropped)} 张板卡的完整原始全图，请重新执行质检"
+            )
+        else:
+            self.lbl_status_msg.setText("已恢复当前板卡为完整原始全图，请重新执行质检")
 
     def start_inspection(self):
         """触发深度学习质检（支持全批检测与局部增量复测）"""
@@ -1936,7 +2269,7 @@ class MainWindow(QMainWindow):
 
         if len(self.batch_files) > 1:
             pending_pairs = [
-                (fp, sid) for fp, sid in zip(self.batch_files, self.batch_slots)
+                (idx, sid) for idx, sid in enumerate(self.batch_slots)
                 if sid in self.pending_retest_slots or sid not in self.batch_results
             ]
             completed_count = len(self.batch_files) - len(pending_pairs)
@@ -1960,29 +2293,35 @@ class MainWindow(QMainWindow):
                 if clicked == btn_cancel:
                     return
                 if clicked == btn_inc:
-                    queue = [p[0] for p in pending_pairs]
-                    slot_ids = [p[1] for p in pending_pairs]
+                    target_indices = [p[0] for p in pending_pairs]
                 else:
-                    queue = list(self.batch_files)
-                    slot_ids = list(self.batch_slots)
+                    target_indices = list(range(len(self.batch_files)))
             else:
-                queue = list(self.batch_files)
-                slot_ids = list(self.batch_slots)
+                target_indices = list(range(len(self.batch_files)))
         else:
-            # 若是单图且进行了裁剪，写入临时文件传递给算法（文件名带 slot_id 避免碰撞）
-            cur_sid = self._current_slot_id() or "single"
-            if self.is_image_cropped:
-                temp_dir = tempfile.gettempdir()
-                temp_path = os.path.join(temp_dir, f"xray_crop_{cur_sid}_{os.path.basename(self.current_img_path)}")
-                cv2.imencode(".jpg", self.active_cv_mat)[1].tofile(temp_path)
-                self.crop_temp_map[temp_path] = self.current_img_path
-                target_path = temp_path
-            else:
-                target_path = self.current_img_path
-            queue = [target_path]
-            slot_ids = [self._current_slot_id()]
+            target_indices = [self.current_batch_index] if self.current_batch_index >= 0 else [0]
 
-        self._run_inspection_queue(queue, slot_ids=slot_ids)
+        # 统一按"每张图自己的裁剪状态"构建送检队列：已裁剪的板卡送入无损裁剪缓存图，
+        # 未裁剪的板卡送入原图，单图 / 批量逻辑完全一致。
+        queue, slot_ids = [], []
+        for idx in target_indices:
+            if not (0 <= idx < len(self.batch_files)):
+                continue
+            queue.append(self._input_path_for_index(idx))
+            slot_ids.append(self.batch_slots[idx] if idx < len(self.batch_slots) else "")
+
+        if not queue:
+            QMessageBox.information(self, "提示", "当前没有待检测的图像")
+            return
+
+        crop_count = sum(
+            1 for i in target_indices
+            if self._crop_rect_of_slot(self.batch_slots[i] if i < len(self.batch_slots) else "")
+        )
+        if crop_count:
+            self.lbl_status_msg.setText(f"质检启动：{len(queue)} 张图像，其中 {crop_count} 张按 ROI 裁剪后的区域检测")
+
+        self._run_inspection_queue(queue, slot_ids=slot_ids, start_index=(target_indices[0] if target_indices else 0))
 
     def _run_inspection_queue(self, queue: list[str], slot_ids: list[str] | None = None, start_index: int = 0):
         """统一启动质检工作线程"""
@@ -2012,7 +2351,7 @@ class MainWindow(QMainWindow):
             self.is_auto_follow_inspection = False
 
     def _handle_worker_started_slot(self, slot_id: str, img_path: str):
-        orig_path = self.crop_temp_map.get(img_path, img_path)
+        orig_path = self._display_path_of(img_path)
         idx = self._index_of_slot(slot_id)
         if idx < 0:
             for i, fp in enumerate(self.batch_files):
@@ -2039,14 +2378,18 @@ class MainWindow(QMainWindow):
     def _handle_single_result(self, result: dict):
         """单张质检完成，保存结果并动态刷新（按 slot_id 精确写入，避免同名文件串台）"""
         raw_path = result.get("input_image_path", self.current_img_path)
-        img_path = self.crop_temp_map.get(raw_path, raw_path)
+        # 送检路径可能是裁剪缓存图，这里保留其真实路径（报告渲染依赖裁剪后的几何尺寸），
+        # 仅单独取原始文件名用于状态提示。
+        img_path = raw_path
         result["input_image_path"] = img_path
+        display_name = os.path.basename(self._display_path_of(img_path))
 
         slot_id = result.get("slot_id") or ""
         idx = self._index_of_slot(slot_id)
         if idx < 0:
+            orig_path = self._display_path_of(img_path)
             for i, fp in enumerate(self.batch_files):
-                if _same_file_path(fp, img_path):
+                if _same_file_path(fp, orig_path):
                     idx = i
                     slot_id = self.batch_slots[i] if i < len(self.batch_slots) else ""
                     break
@@ -2061,7 +2404,7 @@ class MainWindow(QMainWindow):
         self._refresh_project_status_badge()
         if self.report_version > 0:
             self.dirty_since_last_report = True
-            note = f"{'复测' if was_pending_retest else '重测'}: {os.path.basename(img_path)}"
+            note = f"{'复测' if was_pending_retest else '重测'}: {display_name}"
             if note not in self.retest_notes:
                 self.retest_notes.append(note)
         else:
@@ -2069,7 +2412,9 @@ class MainWindow(QMainWindow):
 
         # 核心判定修复：根据当前设定的算法判废阈值，精确重算该图最终质量状态 (PASS / NG)
         temp_session = InspectionSession()
-        is_current_slot = (slot_id == self._current_slot_id()) if slot_id else _same_file_path(img_path, self.current_img_path)
+        is_current_slot = (slot_id == self._current_slot_id()) if slot_id else _same_file_path(
+            self._display_path_of(img_path), self.current_img_path
+        )
         temp_session.load_from_pipeline_result(
             image_path=img_path,
             raw_mat=self.active_cv_mat if is_current_slot else None,
@@ -2547,7 +2892,10 @@ class MainWindow(QMainWindow):
         """收集所有已完成质检的工件数据列表 (严格保持 batch_files 队列顺序与槽位隔离)"""
         items = []
         cur_sid = self._current_slot_id()
-        for fp, sid in zip(self.batch_files, self.batch_slots):
+        for idx, (fp, sid) in enumerate(zip(self.batch_files, self.batch_slots)):
+            # 裁剪板卡必须用裁剪后的图像渲染报告，否则标注坐标会与原图错位
+            report_img_path = self._input_path_for_index(idx) or fp
+
             # 1. 若当前视口正停留在该槽位且已有结果，优先直接取当前活跃 session (包含最新交互复核修改)
             if (
                 self.session
@@ -2556,11 +2904,11 @@ class MainWindow(QMainWindow):
             ):
                 items.append({
                     "image_name": os.path.basename(fp),
-                    "image_path": fp,
+                    "image_path": report_img_path,
                     "summary_stats": self.session.get_summary_stats(),
                     "records": list(self.session.solder_records),
                     "bridge_defects": list(self.session.bridge_defects),
-                    "preview_img_path": self.session.inspected_image_path or fp,
+                    "preview_img_path": self.session.inspected_image_path or report_img_path,
                 })
                 continue
 
@@ -2570,7 +2918,7 @@ class MainWindow(QMainWindow):
             if cached_res is not None:
                 tmp_sess = InspectionSession()
                 tmp_sess.load_from_pipeline_result(
-                    image_path=fp,
+                    image_path=report_img_path,
                     raw_mat=None,
                     result=cached_res,
                     ng_void_thresh=self.config.ng_void_threshold,
@@ -2588,11 +2936,11 @@ class MainWindow(QMainWindow):
                 if not preview_path or not os.path.exists(preview_path):
                     preview_path = cached_res.get("visual_output_path")
                 if not preview_path or not os.path.exists(preview_path):
-                    preview_path = fp
+                    preview_path = report_img_path
 
                 items.append({
                     "image_name": os.path.basename(fp),
-                    "image_path": fp,
+                    "image_path": report_img_path,
                     "summary_stats": tmp_sess.get_summary_stats(),
                     "records": list(tmp_sess.solder_records),
                     "bridge_defects": list(tmp_sess.bridge_defects),

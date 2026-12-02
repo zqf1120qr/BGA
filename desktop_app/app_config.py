@@ -21,6 +21,8 @@ class InspectionConfig:
     hardware_device: str = "auto"           # "auto" | "0" (GPU) | "cpu"
     overlay_alpha: float = 1.0              # 标注透明度 0.1 ~ 1.0 (默认 100%)
     view_mode: str = "all_outline"          # "all_outline" (全部细轮廓) | "defect_only" (仅高亮缺陷) | "raw_image" (纯原图)
+    # 批量模式下确认 ROI 裁剪的应用范围: "ask"(每次询问) | "single"(仅当前板卡) | "batch"(整批同尺寸板卡)
+    crop_apply_scope: str = "ask"
     # 🌟 窗口尺寸与状态记忆 (方案 C: 首次默认最大化全屏)
     window_width: int = 1460
     window_height: int = 920
@@ -111,6 +113,7 @@ class AppConfigManager:
         self.config.inspection_mode = "comprehensive"
         self.config.overlay_alpha = 1.0
         self.config.view_mode = "all_outline"
+        self.config.crop_apply_scope = "ask"
         self.save()
 
     def export_recipe_json(self, export_path: str) -> bool:

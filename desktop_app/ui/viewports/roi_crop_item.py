@@ -3,11 +3,14 @@
 🌟 8 点自由交互式 ROI 裁剪选框图元 (Roi Crop Item)
 --------------------------------------------------
 完美对齐原有 Web 页面图 2 的裁剪交互形态：
-1. 具备 8 个白色方块调节把手 (四角 + 四边中点)；
+1. 具备 8 个高亮橙色方块调节把手 (四角 + 四边中点)；
 2. 鼠标悬停自动呈现相应方位的缩放光标；
 3. 中心区域支持自由拖拽整体移动；
 4. 边界吸附与有效范围约束；
 5. 提供快捷接口输出标准整数坐标 (x1, y1, x2, y2)。
+
+配色说明：X-Ray 底图为灰白系，原白色选框几乎不可见，现改为
+「暗晕描边 + 亮橙虚框 + 四角 L 形角标」，在深灰基底与白亮焊盘上均高对比可辨。
 """
 from __future__ import annotations
 
@@ -22,7 +25,13 @@ from PySide6.QtWidgets import (
 
 
 class RoiCropGraphicsItem(QGraphicsItem):
-    HANDLE_SIZE = 10.0
+    HANDLE_SIZE = 12.0
+
+    # 裁剪选框主题色 (亮橙，与缺陷标注的 绿/黄/红/洋红/青 均不撞色)
+    COLOR_ACCENT = QColor(255, 150, 20, 255)      # 主亮橙 (边框/把手)
+    COLOR_ACCENT_LIGHT = QColor(255, 168, 40, 255)  # 四角角标
+    COLOR_HALO = QColor(4, 8, 16, 210)            # 暗晕描边
+    COLOR_FILL = QColor(255, 138, 0, 26)          # 选区蒙版
 
     # 8 个把手方位标识
     HANDLE_NONE = 0
@@ -160,19 +169,56 @@ class RoiCropGraphicsItem(QGraphicsItem):
 
     def paint(self, painter: QPainter, option: QStyleOptionGraphicsItem, widget: Optional[QWidget] = None):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = self.rect
 
-        # 1. 绘制选框边界线 (白色高亮虚线)
-        border_pen = QPen(QColor(255, 255, 255, 230), 2.0, Qt.PenStyle.DashLine)
-        painter.setPen(border_pen)
-        # 半透明内部填充，轻微提亮被选区域 (与图2视觉完全一致)
-        painter.setBrush(QBrush(QColor(255, 255, 255, 25)))
-        painter.drawRect(self.rect)
+        # 选中区域的极淡暖色蒙版：与灰度底图形成色相区分，又不会遮盖焊点细节
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(self.COLOR_FILL))
+        painter.drawRect(r)
 
-        # 2. 绘制 8 个白色实心方块把手
+        # 1. 双描边"暗晕 + 亮橙虚框"：暗晕保证在白亮焊盘上可见，亮橙保证在深灰基底上醒目，
+        #    两条描边均使用 cosmetic 画笔，任意缩放下线宽恒定为屏幕像素，不会在自适应缩小时细到看不见。
+        halo_pen = QPen(self.COLOR_HALO, 5.0, Qt.PenStyle.SolidLine)
+        halo_pen.setCosmetic(True)
+        halo_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        painter.setPen(halo_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(r)
+
+        core_pen = QPen(self.COLOR_ACCENT, 2.2, Qt.PenStyle.DashLine)
+        core_pen.setCosmetic(True)
+        core_pen.setDashPattern([6.0, 3.5])
+        painter.setPen(core_pen)
+        painter.drawRect(r)
+
+        # 2. 四角加粗 L 形角标：边框被图像内容干扰时，四个角依然能一眼锁定裁剪范围
+        bracket = max(10.0, min(r.width(), r.height()) * 0.12)
+        bracket = min(bracket, r.width() * 0.4, r.height() * 0.4)
+        corner_pen = QPen(self.COLOR_ACCENT_LIGHT, 3.4, Qt.PenStyle.SolidLine)
+        corner_pen.setCosmetic(True)
+        corner_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        painter.setPen(corner_pen)
+        painter.drawLine(QPointF(r.left(), r.top()), QPointF(r.left() + bracket, r.top()))
+        painter.drawLine(QPointF(r.left(), r.top()), QPointF(r.left(), r.top() + bracket))
+        painter.drawLine(QPointF(r.right(), r.top()), QPointF(r.right() - bracket, r.top()))
+        painter.drawLine(QPointF(r.right(), r.top()), QPointF(r.right(), r.top() + bracket))
+        painter.drawLine(QPointF(r.left(), r.bottom()), QPointF(r.left() + bracket, r.bottom()))
+        painter.drawLine(QPointF(r.left(), r.bottom()), QPointF(r.left(), r.bottom() - bracket))
+        painter.drawLine(QPointF(r.right(), r.bottom()), QPointF(r.right() - bracket, r.bottom()))
+        painter.drawLine(QPointF(r.right(), r.bottom()), QPointF(r.right(), r.bottom() - bracket))
+
+        # 3. 绘制 8 个高亮橙色把手 (深色描边确保亮区/暗区都能看清)
         handles = self._get_handles()
-        handle_pen = QPen(QColor(40, 40, 40, 200), 1.0)
-        handle_brush = QBrush(QColor(255, 255, 255, 255))
-        painter.setPen(handle_pen)
-        painter.setBrush(handle_brush)
+        handle_pen = QPen(QColor(6, 10, 18, 235), 1.2)
+        handle_pen.setCosmetic(True)
+        handle_brush = QBrush(self.COLOR_ACCENT)
         for h_rect in handles.values():
+            painter.setPen(handle_pen)
+            painter.setBrush(handle_brush)
             painter.drawRect(h_rect)
+            # 把手中心小白点，进一步强化抓取点的视觉锚定
+            cx, cy = h_rect.center().x(), h_rect.center().y()
+            dot = h_rect.width() * 0.26
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(255, 255, 255, 235)))
+            painter.drawRect(QRectF(cx - dot / 2, cy - dot / 2, dot, dot))

@@ -91,10 +91,14 @@ def save_project_archive(
     active_cropped_slot_id: str = "",
     active_cropped_path: str = "",
     batch_slots: Optional[List[str]] = None,
+    cropped_mats: Optional[Dict[str, np.ndarray]] = None,
 ) -> str:
     """
     将当前全部质检数据打包保存为自包含 `.bga` 工程文件。
     支持以 slot_id（推荐）或 file_path 作为 batch_results / batch_review_overrides 的 Key。
+
+    cropped_mats: {slot_id: 裁剪后的图像矩阵}。裁剪板卡存档时以裁剪图替代原图，
+                  确保工程再次打开后检测结果坐标与图像几何完全一致。
     """
     if not archive_path.lower().endswith(ARCHIVE_EXT) and not archive_path.lower().endswith(".zip"):
         archive_path = archive_path + ARCHIVE_EXT
@@ -167,6 +171,16 @@ def save_project_archive(
                 arc_name = ent["arc_name"]
                 arc_img_path = f"images/{arc_name}"
 
+                # 1. 优先使用该槽位登记的裁剪图（多槽位裁剪 / 整批统一裁剪）
+                slot_crop_mat = (cropped_mats or {}).get(sid)
+                if slot_crop_mat is not None:
+                    ext = os.path.splitext(arc_name)[1] or ".png"
+                    ok, buf = cv2.imencode(ext, slot_crop_mat)
+                    if ok:
+                        zf.writestr(arc_img_path, buf.tobytes(), compress_type=zipfile.ZIP_STORED)
+                        continue
+
+                # 2. 兼容旧的单张 active 裁剪参数
                 is_cropped_target = active_cropped_mat is not None and (
                     (active_cropped_slot_id and sid == active_cropped_slot_id)
                     or (active_cropped_path and _norm_path(fp) == _norm_path(active_cropped_path))
