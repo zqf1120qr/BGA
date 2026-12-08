@@ -36,8 +36,8 @@ FONT_NAME = "Helvetica"
 BOARD_UNIT = "件"
 
 
-def _meta_text(value: Optional[str], fallback: str = "/") -> str:
-    """报告抬头信息文本规范化：去空白、XML 转义；留空回退为斜杠符号"""
+def _meta_text(value: Optional[str], fallback: str = "") -> str:
+    """报告抬头信息文本规范化：去空白、XML 转义；留空则输出空白单元格"""
     txt = (value or "").strip()
     return _xml_escape(txt) if txt else fallback
 
@@ -275,7 +275,7 @@ def _build_batch_xray_cover_flowables(
     def _c_ng(t): return Paragraph(f"<font color='#dc2626'><b>{t}</b></font>", styles["cell_center"])
     def _c_head(t): return Paragraph(f"<font color='#ffffff'><b>{t}</b></font>", styles["header_white"])
 
-    # (不)符合要求列中只填纯数量或“/”，不要括号其他内容
+    # (不)符合要求列中只填纯数量，无需检验的项留空，不要括号其他内容
     v_pass_str = f"{pass_void_boards} {BOARD_UNIT}"
     v_ng_str = f"{ng_void_boards} {BOARD_UNIT}"
 
@@ -305,7 +305,7 @@ def _build_batch_xray_cover_flowables(
         f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>虚焊少锡：</b>合格 {pass_insuff_boards} {BOARD_UNIT}，少锡不良 {ng_insuff_boards} {BOARD_UNIT} (累计检出少锡缩减 {total_insuff} 处)；<br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>人工复核：</b>共确认排除误检 {total_cleared} 处。<br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;<b>批次综合判定结果：{concl_verdict}</b><br/>"
-        f"&nbsp;&nbsp;&nbsp;&nbsp;<font color='#64748b'><i>(注：锡球状态、偏移、焊球间隙、透锡率及多余物指标本次检验免检/不适用，统一标注为“/”)</i></font>"
+        f"&nbsp;&nbsp;&nbsp;&nbsp;<font color='#64748b'><i>(注：锡球状态、偏移、焊球间隙、透锡率及多余物指标本次检验免检/不适用，对应单元格留空)</i></font>"
     )
 
     table_data = [
@@ -316,20 +316,20 @@ def _build_batch_xray_cover_flowables(
         # 行 2: 送检数量居中，不加焊球数量 (跨 1~3)
         [_c_bold("送检数量"), _c_center(f"{total_boards} {BOARD_UNIT}"), "", ""],
         # 行 3: 送检位号居中 (跨 1~3)，显示文件夹名称
-        [_c_bold("送检位号"), _c_center(folder_name or "/"), "", ""],
+        [_c_bold("送检位号"), _c_center("" if folder_name in ("/", "", None) else folder_name), "", ""],
         # 行 4: 分隔行
         ["", "", "", ""],
         # 行 5: 检验项目表头 (纯白字体)
         [_c_head("检验项目"), _c_head("要求指标"), _c_head("符合要求"), _c_head("不符合要求")],
-        # 行 6~13: 8 项指标 (纯数量或 /)
+        # 行 6~13: 8 项指标 (纯数量；无需检验的项留空)
         [_c_bold("空洞"), _c_center(f"≤{v_thresh_pct:.1f}%"), _c_pass(v_pass_str), _c_ng(v_ng_str) if ng_void_boards > 0 else _c_center(v_ng_str)],
         [_c_bold("桥连"), _c_center("无桥连"), _c_pass(b_pass_str), _c_ng(b_ng_str) if ng_bridge_boards > 0 else _c_center(b_ng_str)],
-        [_c_bold("锡球状态"), _c_center("锡球无缺失，大小均匀一致"), _c_center("/"), _c_center("/")],
+        [_c_bold("锡球状态"), _c_center("锡球无缺失，大小均匀一致"), "", ""],
         [_c_bold("虚焊"), _c_center("无虚焊"), _c_pass(i_pass_str), _c_ng(i_ng_str) if ng_insuff_boards > 0 else _c_center(i_ng_str)],
-        [_c_bold("偏移"), _c_center("≤10%"), _c_center("/"), _c_center("/")],
-        [_c_bold("焊球间隙"), _c_center("未违反最小电气间隙"), _c_center("/"), _c_center("/")],
-        [_c_bold("透锡率"), _c_center("100%"), _c_center("/"), _c_center("/")],
-        [_c_bold("多余物"), _c_center("无多余物"), _c_center("/"), _c_center("/")],
+        [_c_bold("偏移"), _c_center("≤10%"), "", ""],
+        [_c_bold("焊球间隙"), _c_center("未违反最小电气间隙"), "", ""],
+        [_c_bold("透锡率"), _c_center("100%"), "", ""],
+        [_c_bold("多余物"), _c_center("无多余物"), "", ""],
         # 行 14: 分隔行
         ["", "", "", ""],
         # 行 15: 检验结论 (跨 0~3)
@@ -678,7 +678,7 @@ def _build_single_item_flowables(
     col_w4 = [4.5 * cm, 4.5 * cm, 4.5 * cm, 4.5 * cm]
     def _th_w(t): return Paragraph(f"<font color='#ffffff'><b>{t}</b></font>", styles["header_white"])
 
-    # 4.1 表格 A: 【系统初判指标统计】(4x4, 纯白表头，显示算法初检原始指标，未检测填 /)
+    # 4.1 表格 A: 【系统初判指标统计】(4x4, 纯白表头，显示算法初检原始指标，未检测项留空)
     flowables.append(Paragraph("【系统初判指标统计】", styles["h2"]))
     t_sys_data = [
         [_th_w("空洞"), _th_w("桥连"), _th_w("虚焊"), _th_w("锡球状态")],
@@ -686,14 +686,14 @@ def _build_single_item_flowables(
             Paragraph(f"<font color='{col_v}'><b>{raw_v_ng} 处</b></font>", styles["cell_center"]),
             Paragraph(f"<font color='{col_b}'><b>{raw_b_ng} 对</b></font>", styles["cell_center"]),
             Paragraph(f"<font color='{col_i}'><b>{raw_i_ng} 处</b></font>", styles["cell_center"]),
-            Paragraph("/", styles["cell_center"]),
+            "",
         ],
         [_th_w("偏移"), _th_w("焊球间隙"), _th_w("透锡率"), _th_w("多余物")],
         [
-            Paragraph("/", styles["cell_center"]),
-            Paragraph("/", styles["cell_center"]),
-            Paragraph("/", styles["cell_center"]),
-            Paragraph("/", styles["cell_center"]),
+            "",
+            "",
+            "",
+            "",
         ],
     ]
     t_sys = Table(t_sys_data, colWidths=col_w4)
@@ -708,7 +708,7 @@ def _build_single_item_flowables(
     flowables.append(t_sys)
     flowables.append(Spacer(1, 4))
 
-    # 4.2 表格 B: 【人工复判指标统计】(4x4, 纯白表头，显示人工复核排除后的当前有效指标，未检测填 /)
+    # 4.2 表格 B: 【人工复判指标统计】(4x4, 纯白表头，显示人工复核排除后的当前有效指标，未检测项留空)
     flowables.append(Paragraph("【人工复判指标统计】", styles["h2"]))
     t_man_data = [
         [_th_w("空洞"), _th_w("桥连"), _th_w("虚焊"), _th_w("锡球状态")],
@@ -716,14 +716,14 @@ def _build_single_item_flowables(
             Paragraph(f"<font color='{col_f_v}'><b>{final_void_ng} 处</b></font>", styles["cell_center"]),
             Paragraph(f"<font color='{col_f_b}'><b>{final_bridge_ng} 对</b></font>", styles["cell_center"]),
             Paragraph(f"<font color='{col_f_i}'><b>{final_insuff_ng} 处</b></font>", styles["cell_center"]),
-            Paragraph("/", styles["cell_center"]),
+            "",
         ],
         [_th_w("偏移"), _th_w("焊球间隙"), _th_w("透锡率"), _th_w("多余物")],
         [
-            Paragraph("/", styles["cell_center"]),
-            Paragraph("/", styles["cell_center"]),
-            Paragraph("/", styles["cell_center"]),
-            Paragraph("/", styles["cell_center"]),
+            "",
+            "",
+            "",
+            "",
         ],
     ]
     t_man = Table(t_man_data, colWidths=col_w4)
@@ -900,8 +900,8 @@ def _build_single_item_flowables(
                 defect_data.append([
                     f"桥连#{b_idx}",
                     f"({rx:.1f}, {ry:.1f})",
-                    "/",
-                    "/",
+                    "",
+                    "",
                     "桥连排除",
                     "焊膏粘连桥连 (已排除)",
                     "已排除误检(PASS)",
