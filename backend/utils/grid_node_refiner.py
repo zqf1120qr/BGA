@@ -1641,7 +1641,7 @@ def refine_points_by_grid_nodes(
     ) -> Tuple[List[PointDict], List[PointDict], List[PointDict], Dict[str, Any]]:
         if not cfg.enable_lattice_completion or len(cur_pts) < max(6, int(cfg.cluster_min_points)):
             return cur_pts, cur_added, cur_removed, {"lattice_count": 0, "lattice_added": 0, "expanded_lines": 0}
-        completed_pts, lat_added, lat_meta = complete_bga_grids_by_affine_lattice(
+        completed_pts, lat_added, lat_removed, lat_meta = complete_bga_grids_by_affine_lattice(
             gray=gray_img,
             seed_points=cur_pts,
             raw_points=raw_points,
@@ -1652,6 +1652,10 @@ def refine_points_by_grid_nodes(
             border_min_edge_ratio=float(cfg.border_min_edge_ratio),
             min_chip_points=max(6, int(cfg.cluster_min_points)),
         )
+        if lat_removed:
+            cur_removed = list(cur_removed) + lat_removed
+            kept_ids_lat = {id(p) for p in completed_pts}
+            cur_added = [p for p in cur_added if id(p) in kept_ids_lat]
         if lat_added:
             cur_added = list(cur_added) + lat_added
         if cfg.enable_overlap_suppression and len(completed_pts) > 1:

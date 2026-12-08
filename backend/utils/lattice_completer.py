@@ -84,6 +84,10 @@ class ChipAppearancePrototype:
     template: np.ndarray        # float32, shape (2*patch_r+1, 2*patch_r+1)
     core_med: float
     core_p85: float
+    core_p25_deep: float        # 主层（较深色）焊球实心锡体 25% 分位灰度基准（抗大空洞干扰）
+    core_p25_iqr: float         # 主层深球核心离散度
+    shallow_thr_edge: float     # 边沿/稀疏行/离网判定为浅层或过孔的 p25 灰度阈值
+    shallow_thr_inner: float    # 内部节点判定为浅层非主层焊球的 p25 灰度阈值
     bg_med: float
     contrast_med: float
     ncc_p15: float
@@ -248,7 +252,11 @@ def _cluster_chips_adaptive(points: List[PointDict], min_chip_points: int = 6) -
         valid = np.where((d >= min_d) & (d <= max_d) & (r_ratio >= 0.66) & (r_ratio <= 1.52))[0]
         if valid.size > 0:
             order = valid[np.argsort(d[valid])[:8]]
-            d0[i] = float(d[order[0]])
+            # 防止双层板错位浅球或紧贴误检过孔（距离约为半个 pitch）把 d0[i] 拉低导致真焊球被主芯片撕裂
+            if order.size >= 2 and float(d[order[0]]) < 0.72 * float(d[order[1]]):
+                d0[i] = float(d[order[1]])
+            else:
+                d0[i] = float(d[order[0]])
             nbr_lists.append((order, d[order]))
         else:
             nbr_lists.append((np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float32)))
@@ -699,12 +707,33 @@ def _merge_split_chip_clusters(
     return out
 
 
+def _sample_ball_core_intensity(gray: np.ndarray, cx: float, cy: float, r: float) -> Tuple[float, float]:
+    """采样候选焊球核心区 (d <= 0.58r) 的 25% 分位数与中位数。
+    p25 代表实心锡球最暗主体，即使焊球存在 30%+ 大空洞，p25 仍与完好深球一致，
+    而背面浅层焊球、浅色过孔或底座浅环的 p25 会显著偏亮。
+    """
+    h, w = gray.shape[:2]
+    r_use = max(3.0, float(r))
+    rc = max(2, int(round(0.60 * r_use)))
+    x1, y1 = max(0, int(round(cx - rc))), max(0, int(round(cy - rc)))
+    x2, y2 = min(w, int(round(cx + rc + 1))), min(h, int(round(cy + rc + 1)))
+    roi = gray[y1:y2, x1:x2].astype(np.float32)
+    if roi.size < 4:
+        return 255.0, 255.0
+    yy, xx = np.indices(roi.shape, dtype=np.float32)
+    dist = np.hypot(xx + x1 - cx, yy + y1 - cy)
+    vals = roi[dist <= 0.58 * r_use]
+    if vals.size < 4:
+        vals = roi.reshape(-1)
+    return float(np.percentile(vals, 25)), float(np.median(vals))
+
+
 def _build_chip_prototype(
     gray: np.ndarray,
     lattice: AffineLattice,
     points: List[PointDict],
 ) -> Optional[ChipAppearancePrototype]:
-    """用芯片已确认的干净种子焊球构建专属中位灰度模板与暗度统计原型。"""
+    """用芯片已确认的干净种子焊球构建专属中位灰度模板与主层深色暗度统计原型。"""
     h, w = gray.shape[:2]
     r_med = max(4.0, float(lattice.r_med))
     patch_r = max(6, int(round(1.38 * r_med)))
@@ -715,13 +744,14 @@ def _build_chip_prototype(
 
     yy, xx = np.indices((psize, psize), dtype=np.float32)
     dist = np.hypot(xx - patch_r, yy - patch_r)
-    core_mask = dist <= 0.52 * r_med
+    core_mask = dist <= 0.58 * r_med
     outer_mask = (dist > 1.12 * r_med) & (dist <= 1.38 * r_med)
     if np.count_nonzero(core_mask) < 6 or np.count_nonzero(outer_mask) < 6:
         return None
 
     patches: List[np.ndarray] = []
     core_meds: List[float] = []
+    core_p25s: List[float] = []
     bg_meds: List[float] = []
     for idx, _ in sorted_items:
         cx, cy = _pt_xy(points[idx])
@@ -731,16 +761,35 @@ def _build_chip_prototype(
         patch = gray[iy - patch_r : iy + patch_r + 1, ix - patch_r : ix + patch_r + 1].astype(np.float32)
         if patch.shape != (psize, psize):
             continue
-        c_m = float(np.median(patch[core_mask]))
+        core_vals = patch[core_mask]
+        c_p25 = float(np.percentile(core_vals, 25))
+        c_m = float(np.median(core_vals))
         b_m = float(np.percentile(patch[outer_mask], 70))
         patches.append(patch)
+        core_p25s.append(c_p25)
         core_meds.append(c_m)
         bg_meds.append(b_m)
 
     if len(patches) < 4:
         return None
 
-    stack = np.stack(patches, axis=0)
+    # 仅用主层较深色球（剔除混入种子中的少量浅色外沿误检）合成标准中位模板
+    p25_arr = np.array(core_p25s, dtype=np.float32)
+    deep_p25_ref = float(np.percentile(p25_arr, 35))
+    deep_q25, deep_q75 = np.percentile(p25_arr, [20, 70])
+    core_p25_iqr = max(2.0, float(deep_q75 - deep_q25))
+
+    deep_keep_idx = [k for k, v in enumerate(core_p25s) if v <= deep_p25_ref + max(12.0, 3.0 * core_p25_iqr)]
+    if len(deep_keep_idx) >= 4:
+        tpl_patches = [patches[k] for k in deep_keep_idx]
+        use_core_meds = [core_meds[k] for k in deep_keep_idx]
+        use_bg_meds = [bg_meds[k] for k in deep_keep_idx]
+    else:
+        tpl_patches = patches
+        use_core_meds = core_meds
+        use_bg_meds = bg_meds
+
+    stack = np.stack(tpl_patches, axis=0)
     template = np.median(stack, axis=0).astype(np.float32)
     t_zero = template - float(np.mean(template))
     t_norm = float(np.linalg.norm(t_zero))
@@ -749,18 +798,22 @@ def _build_chip_prototype(
 
     # 计算种子球自身与模板的 NCC 分布
     nccs = []
-    for patch in patches:
+    for patch in tpl_patches:
         p_zero = patch - float(np.mean(patch))
         p_norm = float(np.linalg.norm(p_zero))
         if p_norm > 1e-4:
             nccs.append(float(np.sum(p_zero * t_zero) / (p_norm * t_norm)))
 
-    core_med = float(np.median(core_meds))
-    core_p85 = float(np.percentile(core_meds, 85))
-    bg_med = float(np.median(bg_meds))
+    core_med = float(np.median(use_core_meds))
+    core_p85 = float(np.percentile(use_core_meds, 85))
+    bg_med = float(np.median(use_bg_meds))
     contrast_med = max(12.0, bg_med - core_med)
     ncc_p15 = float(np.percentile(nccs, 15)) if nccs else 0.50
     ncc_med = float(np.median(nccs)) if nccs else 0.70
+
+    # 主层深球亮度上限：边沿/稀疏杂行严防浅层球与过孔，内部保留充足光照渐变容忍度
+    shallow_thr_edge = deep_p25_ref + max(11.5, 0.22 * contrast_med, 3.5 * core_p25_iqr)
+    shallow_thr_inner = deep_p25_ref + max(17.0, 0.34 * contrast_med, 4.5 * core_p25_iqr)
 
     return ChipAppearancePrototype(
         r_med=r_med,
@@ -768,6 +821,10 @@ def _build_chip_prototype(
         template=template,
         core_med=core_med,
         core_p85=core_p85,
+        core_p25_deep=deep_p25_ref,
+        core_p25_iqr=core_p25_iqr,
+        shallow_thr_edge=float(shallow_thr_edge),
+        shallow_thr_inner=float(shallow_thr_inner),
         bg_med=bg_med,
         contrast_med=contrast_med,
         ncc_p15=ncc_p15,
@@ -884,6 +941,7 @@ def _evaluate_candidate_node(
 
     inner35_med = float(np.median(inner35))
     core_med_loc = float(np.median(core55))
+    core_p25_loc = float(np.percentile(core55, 25))
     core_p30_loc = float(np.percentile(core55, 30))
     wall_p25 = float(np.percentile(wall, 25))
     bg_loc = float(np.percentile(outer, 70))
@@ -929,6 +987,7 @@ def _evaluate_candidate_node(
         "best_ncc": float(best_ncc),
         "raw_conf": float(raw_conf),
         "core_med_loc": float(core_med_loc),
+        "core_p25_loc": float(core_p25_loc),
         "core_p30_loc": float(core_p30_loc),
         "bg_loc": float(bg_loc),
         "local_contrast": float(local_contrast),
@@ -940,6 +999,8 @@ def _evaluate_candidate_node(
         "center_bright_jump": float(center_bright_jump),
         "is_pure_via": bool(is_pure_via),
         "is_blank": bool(is_blank),
+        "shallow_thr_edge": float(proto.shallow_thr_edge),
+        "shallow_thr_inner": float(proto.shallow_thr_inner),
     }
 
 
@@ -949,7 +1010,7 @@ def _passes_tier(ev: Dict[str, Any], tier: str) -> bool:
     - strong_interior: 3~4 邻域直接被真焊球包围的内部空洞（高召回）
     - interior: 同行或同列被真焊球夹住且 >=2 邻域
     - edge: 四条外边沿非角点（含外扩整排/整列探测）
-    - corner: 芯片四角（严格实心球验证，精准区分 8.jpg 漏检角球 vs 10/18/41.jpg 真实缺角）
+    - corner: 芯片四角（严格实心球验证，精准区分 8.jpg/9.jpg 漏检角球 vs 10/18/41.jpg 真实缺角）
     """
     if ev["is_pure_via"] or ev["is_blank"]:
         return False
@@ -962,6 +1023,17 @@ def _passes_tier(ev: Dict[str, Any], tier: str) -> bool:
     rd30 = ev["rel_dark_p30"]
     re = ev["radial_edge"]
     re_r = ev["radial_edge_pos_ratio"]
+    p25_loc = float(ev.get("core_p25_loc", 0.0))
+    thr_edge = float(ev.get("shallow_thr_edge", 255.0))
+    thr_inner = float(ev.get("shallow_thr_inner", 255.0))
+
+    # 主层深色一致性守卫：双层立体 X-ray 仅补较深主层焊球，杜绝将浅色背面球/过孔补入阵列
+    if tier in ("edge", "corner"):
+        if p25_loc > thr_edge + 3.0:
+            return False
+    else:
+        if p25_loc > thr_inner + 4.0:
+            return False
 
     if tier == "strong_interior":
         # 四周全是真焊球：只要有 YOLO 共振或清晰暗圆盘特征即可救回
@@ -1048,26 +1120,32 @@ def complete_bga_grids_by_affine_lattice(
     fill_rounds: int = 2,
     border_min_edge_ratio: float = 0.82,
     min_chip_points: int = 6,
-) -> Tuple[List[PointDict], List[PointDict], Dict[str, Any]]:
+) -> Tuple[List[PointDict], List[PointDict], List[PointDict], Dict[str, Any]]:
     """
     主入口：对已经过基础真实性清洗的 seed_points 执行：
     1. 异尺度独立芯片聚类与分裂合并；
-    2. 逐芯片 2D 仿射晶格拟合与外观原型模板学习；
-    3. 四周整行/整列漏检外扩探测；
-    4. 行列内部 / 边沿 / 四角迭代查漏补缺；
+    2. 逐芯片 2D 仿射晶格拟合与主层深色焊球外观原型学习；
+    3. 收编被近距误检撕裂的同层真深球，先清障剔除“芯片邻域离网偏离点”与“明显偏浅的背面层/过孔误检”；
+    4. 四周整行/整列漏检外扩探测与行列内部 / 边沿 / 四角迭代查漏补缺；
     5. 为所有已验证网格节点打上精准 (GridId, GridRow, GridCol, DrawRadius, GridVerifiedSolder)。
     """
+    empty_meta = {
+        "lattice_count": 0,
+        "lattice_added": 0,
+        "lattice_removed": 0,
+        "expanded_lines": 0,
+    }
     if len(seed_points) < min_chip_points:
-        return list(seed_points), [], {"lattice_count": 0, "lattice_added": 0, "expanded_lines": 0}
+        return list(seed_points), [], [], empty_meta
 
     working_points: List[PointDict] = [dict(p) for p in seed_points]
     clusters = _cluster_chips_adaptive(working_points, min_chip_points=min_chip_points)
     if not clusters:
-        return working_points, [], {"lattice_count": 0, "lattice_added": 0, "expanded_lines": 0}
+        return working_points, [], [], empty_meta
 
     lattices = _merge_split_chip_clusters(working_points, clusters)
     if not lattices:
-        return working_points, [], {"lattice_count": 0, "lattice_added": 0, "expanded_lines": 0}
+        return working_points, [], [], empty_meta
 
     # 预提取 raw_points 向量加速检索
     if raw_points:
@@ -1079,12 +1157,145 @@ def complete_bga_grids_by_affine_lattice(
         raw_confs = np.zeros((0,), dtype=np.float32)
         raw_rs = np.zeros((0,), dtype=np.float32)
 
+    # 清除上一阶段旧正交网格遗留的 GridId/GridRow/GridCol，
+    # 防止未被新仿射晶格匹配的离网点与新坐标系 GridId 撞车，在 Pass 2 仿射纠偏时发生坐标漂移
+    for p in working_points:
+        p.pop("GridId", None)
+        p.pop("GridRow", None)
+        p.pop("GridCol", None)
+
+    # 阶段 A：先为全部有效芯片构建主层深色外观原型
+    protos: Dict[int, ChipAppearancePrototype] = {}
+    for lat in lattices:
+        pr = _build_chip_prototype(gray, lat, working_points)
+        if pr is not None:
+            protos[lat.grid_id] = pr
+
+    # 阶段 B：全局对齐收编（挽回因紧邻背面浅球/过孔被聚类撕裂、但精准落在晶格上的同层真深球）
+    assigned_gid: Dict[int, int] = {}
+    for lat in lattices:
+        for idx in lat.idx_to_node.keys():
+            assigned_gid[idx] = lat.grid_id
+
+    for lat in lattices:
+        proto = protos.get(lat.grid_id)
+        if proto is None:
+            continue
+        min_pitch = min(lat.pitch_u, lat.pitch_v)
+        absorb_tol = 0.30 * min_pitch
+        cands = []
+        for idx, p in enumerate(working_points):
+            if idx in assigned_gid:
+                continue
+            px, py = _pt_xy(p)
+            rf, cf = lat.project(px, py)
+            if not (lat.min_row - 1.5 <= rf <= lat.max_row + 1.5 and lat.min_col - 1.5 <= cf <= lat.max_col + 1.5):
+                continue
+            ri, ci = int(round(rf)), int(round(cf))
+            if (ri, ci) in lat.node_to_idx:
+                continue
+            gx, gy = lat.predict(ri, ci)
+            res = math.hypot(px - gx, py - gy)
+            if res > absorb_tol:
+                continue
+            p25_v, _ = _sample_ball_core_intensity(gray, px, py, proto.r_med)
+            if p25_v <= proto.shallow_thr_edge:
+                cands.append((res, idx, ri, ci))
+        cands.sort(key=lambda z: z[0])
+        absorbed_any = False
+        for res, idx, ri, ci in cands:
+            if idx in assigned_gid or (ri, ci) in lat.node_to_idx:
+                continue
+            lat.node_to_idx[(ri, ci)] = idx
+            lat.idx_to_node[idx] = (ri, ci, res)
+            assigned_gid[idx] = lat.grid_id
+            absorbed_any = True
+        if absorbed_any:
+            rows_now = [rc[0] for rc in lat.node_to_idx.keys()]
+            cols_now = [rc[1] for rc in lat.node_to_idx.keys()]
+            lat.min_row, lat.max_row = _robust_line_span(rows_now, cols_now, axis="row")
+            lat.min_col, lat.max_col = _robust_line_span(rows_now, cols_now, axis="col")
+
+    # 阶段 C：清障——剔除“明显偏浅的非主层背面球/过孔/稀疏底座孔”以及“芯片邻域内脱离行列的离网点”
+    removed_reasons: Dict[int, str] = {}
+
+    # C1. 剔除各芯片网格内明显偏浅的浅层/过孔伪点，以及主矩形外稀疏杂行/杂列中的浅灰伪点
+    for lat in lattices:
+        proto = protos.get(lat.grid_id)
+        if proto is None or len(lat.node_to_idx) < 10:
+            continue
+        to_drop: List[Tuple[int, int, int, str]] = []
+        for (ri, ci), idx in list(lat.node_to_idx.items()):
+            px, py = _pt_xy(working_points[idx])
+            p25_v, med_v = _sample_ball_core_intensity(gray, px, py, proto.r_med)
+            outside_rect = (ri < lat.min_row or ri > lat.max_row or ci < lat.min_col or ci > lat.max_col)
+            on_rect_edge = (not outside_rect) and (
+                ri in (lat.min_row, lat.max_row) or ci in (lat.min_col, lat.max_col)
+            )
+            if outside_rect:
+                # 稀疏外挂杂行/杂列：若明显比主层深球浅（如 9.jpg 底部 3 个底座孔、顶部过孔，8.jpg 底部 2 个底座孔与右侧孤立浅球），直接剔除
+                line_cnt_r = sum(1 for (rr, _) in lat.node_to_idx.keys() if rr == ri)
+                line_cnt_c = sum(1 for (_, cc) in lat.node_to_idx.keys() if cc == ci)
+                is_very_sparse = (ri < lat.min_row or ri > lat.max_row) and line_cnt_r <= 2 or \
+                                 (ci < lat.min_col or ci > lat.max_col) and line_cnt_c <= 2
+                sparse_p25_thr = (
+                    proto.core_p25_deep + max(9.5, 0.16 * proto.contrast_med, 2.8 * proto.core_p25_iqr)
+                    if is_very_sparse else proto.shallow_thr_edge
+                )
+                sparse_med_thr = (
+                    proto.core_med + max(11.0, 0.20 * proto.contrast_med)
+                    if is_very_sparse else (proto.core_med + max(15.0, 0.28 * proto.contrast_med))
+                )
+                if p25_v > sparse_p25_thr or med_v > sparse_med_thr:
+                    to_drop.append((ri, ci, idx, "lattice_sparse_shallow_outlier"))
+            elif on_rect_edge:
+                # 芯片最外侧边沿行/列（如 8.jpg 最右侧浅灰过孔列）：若实心核心明显偏浅，剔除
+                if p25_v > proto.shallow_thr_edge and med_v > (proto.core_med + max(14.0, 0.25 * proto.contrast_med)):
+                    to_drop.append((ri, ci, idx, "lattice_edge_shallow_outlier"))
+            else:
+                # 芯片内部：只有当实心核心比主层浅出一个层级（明显是无前层深球、仅存背面浅球或白过孔）才剔除
+                if p25_v > proto.shallow_thr_inner:
+                    to_drop.append((ri, ci, idx, "lattice_inner_shallow_outlier"))
+
+        if to_drop:
+            for ri, ci, idx, reason in to_drop:
+                lat.node_to_idx.pop((ri, ci), None)
+                lat.idx_to_node.pop(idx, None)
+                if assigned_gid.get(idx) == lat.grid_id:
+                    assigned_gid.pop(idx, None)
+                removed_reasons[idx] = reason
+            if lat.node_to_idx:
+                rows_now = [rc[0] for rc in lat.node_to_idx.keys()]
+                cols_now = [rc[1] for rc in lat.node_to_idx.keys()]
+                lat.min_row, lat.max_row = _robust_line_span(rows_now, cols_now, axis="row")
+                lat.min_col, lat.max_col = _robust_line_span(rows_now, cols_now, axis="col")
+                # 清除噪声后刷新该芯片主层原型
+                new_pr = _build_chip_prototype(gray, lat, working_points)
+                if new_pr is not None:
+                    protos[lat.grid_id] = new_pr
+
+    # C2. 剔除落在任意高刚性芯片焊盘区（含外扩 1.40 格缓冲带）内、却脱离行列网格的离网误检点
+    # （如 9.jpg 右上角间隙里的双层错位浅球、芯片左上角外沿过孔、11.jpg 底部脱离行列的白通孔）
+    for idx, p in enumerate(working_points):
+        if idx in assigned_gid or idx in removed_reasons:
+            continue
+        px, py = _pt_xy(p)
+        for lat in lattices:
+            if len(lat.node_to_idx) < 10:
+                continue
+            rf, cf = lat.project(px, py)
+            if (lat.min_row - 1.40 <= rf <= lat.max_row + 1.40) and (lat.min_col - 1.40 <= cf <= lat.max_col + 1.40):
+                removed_reasons[idx] = "lattice_offgrid_outlier"
+                break
+
+    # 维护全图当前有效（未删除）点坐标，障碍点已清除不再阻挡真实深球的行列补检！
+    cur_xy_list: List[Tuple[float, float]] = [
+        _pt_xy(p) for idx, p in enumerate(working_points) if idx not in removed_reasons
+    ]
+
     all_added: List[PointDict] = []
     expanded_lines_total = 0
     lattice_summaries: List[Dict[str, Any]] = []
-
-    # 维护全图所有当前保留点坐标，严防跨芯片/同芯片重叠补点
-    cur_xy_list = [_pt_xy(p) for p in working_points]
 
     def _is_too_close_to_existing(cx: float, cy: float, r_ref: float, min_pitch: float) -> bool:
         min_sep = max(1.32 * r_ref, 0.68 * min_pitch)
@@ -1094,16 +1305,9 @@ def complete_bga_grids_by_affine_lattice(
                     return True
         return False
 
-    # 清除上一阶段旧正交网格遗留的 GridId/GridRow/GridCol，
-    # 防止未被新仿射晶格匹配的离网点与新坐标系 GridId 撞车，在 Pass 2 仿射纠偏时发生坐标漂移
-    for p in working_points:
-        p.pop("GridId", None)
-        p.pop("GridRow", None)
-        p.pop("GridCol", None)
-
     for lat in lattices:
-        proto = _build_chip_prototype(gray, lat, working_points)
-        if proto is None:
+        proto = protos.get(lat.grid_id)
+        if proto is None or len(lat.node_to_idx) < 6:
             continue
 
         gid = lat.grid_id
@@ -1289,9 +1493,20 @@ def complete_bga_grids_by_affine_lattice(
             "expanded_lines": int(chip_expanded),
         })
 
-    return working_points, all_added, {
+    final_kept: List[PointDict] = []
+    all_removed: List[PointDict] = []
+    for idx, p in enumerate(working_points):
+        if idx in removed_reasons:
+            q = dict(p)
+            q["RejectReason"] = removed_reasons[idx]
+            all_removed.append(q)
+        else:
+            final_kept.append(p)
+
+    return final_kept, all_added, all_removed, {
         "lattice_count": int(len(lattices)),
         "lattice_added": int(len(all_added)),
+        "lattice_removed": int(len(all_removed)),
         "expanded_lines": int(expanded_lines_total),
         "lattices": lattice_summaries,
     }
