@@ -35,6 +35,10 @@ try:
         is_solder_truncated_by_image_border,
         suppress_overlapping_solder_points,
     )
+    from utils.lattice_completer import (
+        complete_bga_grids_by_affine_lattice,
+        recover_pregrid_bga_clusters,
+    )
 except ImportError:
     from .tool_kit import (
         compute_image_intensity_bounds,
@@ -42,6 +46,10 @@ except ImportError:
         filter_points_by_bga_cluster,
         is_solder_truncated_by_image_border,
         suppress_overlapping_solder_points,
+    )
+    from .lattice_completer import (
+        complete_bga_grids_by_affine_lattice,
+        recover_pregrid_bga_clusters,
     )
 
 PointDict = Dict[str, Any]
@@ -183,6 +191,13 @@ class GridNodeRefineConfig:
     enable_border_truncation_filter: bool = True
     border_min_edge_ratio: float = 0.82
     cluster_min_points: int = 6
+
+    # v6: 多尺度独立芯片 2D 仿射晶格拟合 + 同芯片外观原型模板 + 行列外扩探测与查漏补缺
+    # 解决多芯片异尺度全局 pitch 错位、边界/四角漏检、整排漏检与叠加过孔导致的焊球误删
+    enable_lattice_completion: bool = True
+    lattice_recover_pregrid_clusters: bool = True
+    lattice_expand_border_rounds: int = 3
+    lattice_fill_rounds: int = 2
 
     # 调试
     attach_node_features: bool = True
@@ -1590,13 +1605,16 @@ def refine_points_by_grid_nodes(
     image_bgr: np.ndarray,
     points: List[PointDict],
     cfg: Optional[GridNodeRefineConfig] = None,
+    raw_points: Optional[List[PointDict]] = None,
+    pregrid_points: Optional[List[PointDict]] = None,
 ) -> Tuple[List[PointDict], List[PointDict], List[PointDict], Dict[str, Any]]:
     """输入当前 points，输出：kept_points, removed_points, added_points, meta。
 
-    v5 关键增强：
-      1) 保留 v3/v4 的多网格、实心暗斑视觉证据与 void mask 机制；
-      2) 补点阶段同步校验 X-ray 实心焊球物理真实性，杜绝边界/内部过孔被补成焊点；
-      3) 无论是否拟合出正交网格（含无 BGA 干扰图与任意旋转角 BGA），统一执行物理真实性 + 旋转不变阵列聚类收口。
+    v6 关键增强：
+      1) 保留 v3/v4/v5 的基础清洗、物理真实性校验与旋转不变阵列聚类收口（确保无 BGA 干扰图 0 误检）；
+      2) 从 pregrid_points 中安全抢救被全局单 pitch matrix_window 错杀的异尺度真 BGA 芯片；
+      3) 基于高纯度确认焊球，按异尺度芯片独立拟合 2D 仿射晶格 + 学习芯片专属外观原型模板，
+         执行四周整行/整列外扩探测与内部/边沿/四角分级行列查漏补缺，显著规避焊点漏检。
     """
     cfg = cfg or GridNodeRefineConfig()
     if image_bgr is None:
@@ -1604,15 +1622,60 @@ def refine_points_by_grid_nodes(
 
     gray_img, img_p15, img_p85 = compute_image_intensity_bounds(image_bgr)
 
+    # 先从 filtered_points_pregrid 安全抢救被全局单 pitch 窗口错杀的异尺度 BGA 芯片点
+    pregrid_rescued_cnt = 0
+    if cfg.enable_lattice_completion and cfg.lattice_recover_pregrid_clusters and pregrid_points:
+        points, pregrid_rescued_cnt = recover_pregrid_bga_clusters(
+            gray=gray_img,
+            existing_points=points,
+            pregrid_points=pregrid_points,
+            img_p15=img_p15,
+            img_p85=img_p85,
+            min_cluster_size=max(6, int(cfg.cluster_min_points)),
+        )
+
+    def _run_lattice_stage(
+        cur_pts: List[PointDict],
+        cur_added: List[PointDict],
+        cur_removed: List[PointDict],
+    ) -> Tuple[List[PointDict], List[PointDict], List[PointDict], Dict[str, Any]]:
+        if not cfg.enable_lattice_completion or len(cur_pts) < max(6, int(cfg.cluster_min_points)):
+            return cur_pts, cur_added, cur_removed, {"lattice_count": 0, "lattice_added": 0, "expanded_lines": 0}
+        completed_pts, lat_added, lat_meta = complete_bga_grids_by_affine_lattice(
+            gray=gray_img,
+            seed_points=cur_pts,
+            raw_points=raw_points,
+            img_p15=img_p15,
+            img_p85=img_p85,
+            expand_border_rounds=int(cfg.lattice_expand_border_rounds),
+            fill_rounds=int(cfg.lattice_fill_rounds),
+            border_min_edge_ratio=float(cfg.border_min_edge_ratio),
+            min_chip_points=max(6, int(cfg.cluster_min_points)),
+        )
+        if lat_added:
+            cur_added = list(cur_added) + lat_added
+        if cfg.enable_overlap_suppression and len(completed_pts) > 1:
+            ov_kept, ov_rem = suppress_overlapping_solder_points(completed_pts)
+            if ov_rem:
+                cur_removed = list(cur_removed) + ov_rem
+                kept_ids_ov = {id(p) for p in ov_kept}
+                cur_added = [p for p in cur_added if id(p) in kept_ids_ov]
+            completed_pts = ov_kept
+        return completed_pts, cur_added, cur_removed, lat_meta
+
     if len(points) < cfg.min_points_for_grid:
         final_pts, extra_rem, extra_stat = _apply_authenticity_and_cluster_filter(
             image_bgr, points, cfg, gray=gray_img, img_p15=img_p15, img_p85=img_p85
         )
-        return final_pts, extra_rem, [], {
-            "enabled": False,
-            "reason": "not_enough_points",
+        final_pts, lat_added, extra_rem, lat_meta = _run_lattice_stage(final_pts, [], extra_rem)
+        return final_pts, extra_rem, lat_added, {
+            "enabled": bool(lat_meta.get("lattice_count", 0) > 0),
+            "reason": "not_enough_points_lattice_fallback" if lat_meta.get("lattice_count", 0) > 0 else "not_enough_points",
+            "pregrid_cluster_rescued": int(pregrid_rescued_cnt),
             "auth_removed_count": extra_stat["auth_removed"],
             "cluster_removed_count": extra_stat["cluster_removed"],
+            "added_count": int(len(lat_added)),
+            "lattice_meta": lat_meta,
         }
 
     grids = fit_grid_models(points, cfg)
@@ -1620,11 +1683,15 @@ def refine_points_by_grid_nodes(
         final_pts, extra_rem, extra_stat = _apply_authenticity_and_cluster_filter(
             image_bgr, points, cfg, gray=gray_img, img_p15=img_p15, img_p85=img_p85
         )
-        return final_pts, extra_rem, [], {
-            "enabled": False,
-            "reason": "grid_fit_failed",
+        final_pts, lat_added, extra_rem, lat_meta = _run_lattice_stage(final_pts, [], extra_rem)
+        return final_pts, extra_rem, lat_added, {
+            "enabled": bool(lat_meta.get("lattice_count", 0) > 0),
+            "reason": "grid_fit_failed_lattice_fallback" if lat_meta.get("lattice_count", 0) > 0 else "grid_fit_failed",
+            "pregrid_cluster_rescued": int(pregrid_rescued_cnt),
             "auth_removed_count": extra_stat["auth_removed"],
             "cluster_removed_count": extra_stat["cluster_removed"],
+            "added_count": int(len(lat_added)),
+            "lattice_meta": lat_meta,
         }
 
     grid_by_id = {int(g.grid_id): g for g in grids}
@@ -1852,9 +1919,12 @@ def refine_points_by_grid_nodes(
         kept_ids = {id(p) for p in final_points}
         added = [p for p in added if id(p) in kept_ids]
 
+    # v6: 在高纯度确认焊球基础上执行多尺度独立芯片 2D 仿射晶格拟合与行列查漏补缺
+    final_points, added, removed, lattice_meta = _run_lattice_stage(final_points, added, removed)
+
     meta: Dict[str, Any] = {
         "enabled": True,
-        "version": "v5_authenticity_and_cluster_guard",
+        "version": "v6_affine_lattice_rowcol_completion",
         "grid_count": int(len(grids)),
         "pitch_x": round(float(np.median([g.pitch_x for g in grids])), 4),
         "pitch_y": round(float(np.median([g.pitch_y for g in grids])), 4),
@@ -1878,6 +1948,8 @@ def refine_points_by_grid_nodes(
         "kept_count": int(len(final_points) - len(added)),
         "removed_count": int(len(removed)),
         "added_count": int(len(added)),
+        "pregrid_cluster_rescued": int(pregrid_rescued_cnt),
+        "lattice_meta": lattice_meta,
         "auth_removed_count": int(extra_stat["auth_removed"]),
         "overlap_removed_count": int(extra_stat["overlap_removed"]),
         "cluster_removed_count": int(extra_stat["cluster_removed"]),
@@ -1917,8 +1989,16 @@ def apply_grid_node_refine_to_result_item(
     item = dict(result_item)
     image = item.get(image_key)
     points = list(item.get(points_key, []))
+    raw_points = item.get("raw_points")
+    pregrid_points = item.get("filtered_points_pregrid")
 
-    refined, removed2, added2, meta = refine_points_by_grid_nodes(image, points, cfg=cfg)
+    refined, removed2, added2, meta = refine_points_by_grid_nodes(
+        image,
+        points,
+        cfg=cfg,
+        raw_points=raw_points,
+        pregrid_points=pregrid_points,
+    )
 
     old_removed = list(item.get(removed_key, []))
     old_added = list(item.get(added_key, []))

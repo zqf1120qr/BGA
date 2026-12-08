@@ -681,7 +681,8 @@ def _resolve_refined_solder_overlaps(
                 and krow is not None and kcol is not None
                 and (int(row) != int(krow) or int(col) != int(kcol))
             )
-            if same_grid_distinct_node and not is_added and not kis_added:
+            # 同芯片网格的不同合法节点（包含经由仿射晶格查漏补缺验证的节点）仅做阶段 2 相切微缩，不误删
+            if same_grid_distinct_node:
                 continue
 
             if (gid is not None or kgid is not None) and dist < 0.98 * r_sum:
@@ -734,7 +735,11 @@ def _refine_single_solder_geometry(
     x_c, y_c, r = float(data.get("center_x", 0)), float(data.get("center_y", 0)), float(data.get("radius", 0))
 
     draw_r = float(data.get("draw_radius", 0.0) or 0.0)
-    if draw_r > 0 and 0.65 * array_nominal_r <= draw_r <= 1.45 * array_nominal_r:
+    has_chip_grid = data.get("grid_id") is not None
+    if has_chip_grid and draw_r >= float(SOLDER_MIN_RADIUS):
+        # 多芯片异尺度场景下，优先尊重当前焊球所属芯片的独立标称半径，避免被大/小芯片全局均值拉偏
+        ball_ref_r = draw_r
+    elif draw_r > 0 and 0.65 * array_nominal_r <= draw_r <= 1.45 * array_nominal_r:
         ball_ref_r = draw_r
     elif 0.65 * array_nominal_r <= r <= 1.45 * array_nominal_r:
         ball_ref_r = array_nominal_r

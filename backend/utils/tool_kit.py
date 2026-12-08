@@ -3112,7 +3112,7 @@ def suppress_overlapping_solder_points(
             kcol = kp.get("GridCol")
             kis_added = bool(kp.get("AddedByGrid", False) or kp.get("AddedByGridNode", False))
 
-            # 2. 双方属于同一网格的不同合法节点（例如密集封装相邻两颗真焊球相切）：保护不删
+            # 2. 双方属于同一网格的不同合法节点（例如密集封装相邻两颗真焊球相切，含经晶格补检验证的节点）：保护不删
             same_grid_distinct_node = (
                 gid is not None
                 and kgid is not None
@@ -3121,7 +3121,10 @@ def suppress_overlapping_solder_points(
                 and krow is not None and kcol is not None
                 and (int(row) != int(krow) or int(col) != int(kcol))
             )
-            if same_grid_distinct_node and not is_added and not kis_added:
+            both_verified_lattice = bool(p.get("GridVerifiedSolder", False) or not is_added) and bool(
+                kp.get("GridVerifiedSolder", False) or not kis_added
+            )
+            if same_grid_distinct_node and both_verified_lattice:
                 continue
 
             # 3. 至少一方在网格上且另一方为离网缝隙点/不同网格/网格补点：禁止相交侵占
