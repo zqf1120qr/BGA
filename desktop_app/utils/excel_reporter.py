@@ -64,6 +64,18 @@ def _apply_detail_sheet_col_widths(ws):
         ws.column_dimensions[col_letter].width = width
 
 
+def _ratio_text(count: Any, total: Any) -> str:
+    """缺陷数量占焊点总数的百分比文本（如 3.2%）；焊点总数为 0 时填 /"""
+    try:
+        c = float(count or 0)
+        t = float(total or 0)
+    except (TypeError, ValueError):
+        return "/"
+    if t <= 0:
+        return "/"
+    return f"{c / t * 100:.1f}%"
+
+
 def _apply_sheet_styles_and_col_width(ws, openpyxl_utils_col_letter):
     """自适应列宽并强制开启网格线 (针对总览看板等小行数工作表)"""
     ws.views.sheetView[0].showGridLines = True
@@ -353,22 +365,23 @@ def export_batch_inspection_excel(
     # 主标题
     ws_batch["A1"] = "X射线 批量工业质检综合汇总报表"
     ws_batch["A1"].font = font_main_title
-    ws_batch.merge_cells("A1:K1")
+    # 汇总清单共 15 列 (序号…详细数据工作表)，标题横向铺满整表
+    ws_batch.merge_cells("A1:O1")
     if report_version:
         ver_text = f"报告版本: {report_version}"
         if version_note:
             ver_text += f" | 变更说明: {version_note}"
         ws_batch["A2"] = ver_text
         ws_batch["A2"].font = Font(name="微软雅黑", size=10, bold=True, color="475569")
-        ws_batch.merge_cells("A2:K2")
+        ws_batch.merge_cells("A2:O2")
 
     # 宏观指标卡片
     overview_cards = [
         ("受检工件总数", total_boards, "批次最终判定", "PASS (全部合格)" if ng_boards == 0 else f"NG (含 {ng_boards} 片缺陷)"),
         ("合格工件数量", pass_boards, "批次合格率", f"{pass_rate:.1f}%"),
         ("不合格工件数", ng_boards, "报告导出时间", now_str),
-        ("受检焊球总数", total_solders, "空洞超标总数", f"{total_void_ng} 处"),
-        ("桥连短路总数", f"{total_bridge} 对", "虚焊少锡总数", f"{total_insuff} 处"),
+        ("受检焊球总数", total_solders, "空洞超标总数", f"{total_void_ng} 处 ({_ratio_text(total_void_ng, total_solders)})"),
+        ("桥连短路总数", f"{total_bridge} 对", "虚焊少锡总数", f"{total_insuff} 处 ({_ratio_text(total_insuff, total_solders)})"),
         ("人工复核排除", f"{total_cleared} 处", "平均单片耗时", f"{avg_elapsed:.1f} ms"),
     ]
 
@@ -408,8 +421,8 @@ def export_batch_inspection_excel(
     batch_table_start_row = 10
     batch_headers = [
         "序号", "工件图像名称", "整板最终判定", "检测焊点数",
-        "空洞超标", "桥连短路", "虚焊少锡", "人工排除",
-        "最大空洞比", "最大少锡率", "检测用时(ms)", "详细数据工作表"
+        "空洞超标", "空洞占比", "桥连短路", "桥连占比", "虚焊少锡", "虚焊占比",
+        "人工排除", "最大空洞比", "最大少锡率", "检测用时(ms)", "详细数据工作表"
     ]
 
     for col_i, h in enumerate(batch_headers, start=1):
@@ -441,8 +454,11 @@ def export_batch_inspection_excel(
             b_status,
             stats.get("total_solders", 0),
             stats.get("void_ng_count", 0),
+            _ratio_text(stats.get("void_ng_count", 0), stats.get("total_solders", 0)),
             stats.get("bridge_count", 0),
+            _ratio_text(stats.get("bridge_count", 0), stats.get("total_solders", 0)),
             stats.get("insufficient_count", 0),
+            _ratio_text(stats.get("insufficient_count", 0), stats.get("total_solders", 0)),
             stats.get("manual_cleared_count", 0),
             f"{float(stats.get('max_void_rate') or 0.0) * 100:.2f}%",
             f"-{float(stats.get('max_reduction_percent') or 0.0):.2f}%",
@@ -463,7 +479,7 @@ def export_batch_inspection_excel(
                 # 整板判定
                 cell.font = Font(name="微软雅黑", size=10, bold=True, color="15803D" if is_pass else "B91C1C")
                 cell.fill = fill_pass if is_pass else fill_ng
-            elif col_i == 12:
+            elif col_i == 15:
                 # 超链接到工件 Sheet
                 cell.value = f'=HYPERLINK("#{sheet_title}!A1", "查看工件明细 ➜")'
                 cell.font = font_link

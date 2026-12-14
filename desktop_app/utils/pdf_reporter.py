@@ -411,6 +411,18 @@ def _build_batch_xray_cover_flowables(
     return flowables
 
 
+def _pct_ratio(count: Any, total: Any) -> str:
+    """缺陷数量占焊点总数的百分比文本（如 3.2%）；焊点总数为 0 时填 /"""
+    try:
+        c = float(count or 0)
+        t = float(total or 0)
+    except (TypeError, ValueError):
+        return "/"
+    if t <= 0:
+        return "/"
+    return f"{c / t * 100:.1f}%"
+
+
 def _build_batch_item_list_flowables(
     batch_items: List[Dict[str, Any]],
     styles: Dict[str, Any],
@@ -421,7 +433,8 @@ def _build_batch_item_list_flowables(
     构建第二页：【X 射线检测批次工件质检清单总览】
     1. 标题更新为《X 射线检测批次工件质检清单总览》；
     2. 表头文字纯白加粗显示；
-    3. 彻底移除底部品质主管/工艺工程师/批次检验日期签字栏。
+    3. 缺陷列精简为「空洞 / 桥连 / 虚焊」，指标改为占该工件焊点总数的百分比；
+    4. 彻底移除底部品质主管/工艺工程师/批次检验日期签字栏。
     """
     from reportlab.lib import colors
     from reportlab.lib.units import cm
@@ -437,7 +450,7 @@ def _build_batch_item_list_flowables(
     def _th(t): return Paragraph(f"<font color='#ffffff'><b>{t}</b></font>", styles["header_white"])
 
     item_table_data = [
-        [_th("序号"), _th("工件图片名称 (点击跳转明细)"), _th("焊点数"), _th("空洞NG"), _th("桥连短路"), _th("虚焊少锡"), _th("人工排除"), _th("最终判定")]
+        [_th("序号"), _th("工件图片名称 (点击跳转明细)"), _th("焊点数"), _th("空洞"), _th("桥连"), _th("虚焊"), _th("人工排除"), _th("最终判定")]
     ]
     item_table_styles = [
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
@@ -456,15 +469,16 @@ def _build_batch_item_list_flowables(
         is_p = str(b_status).startswith("PASS")
         item_anchor = f"bga_item_{idx}"
 
-        linked_name = Paragraph(f"<a href='#{item_anchor}'><font color='#1e3a8a'><b>{img_name} ➜</b></font></a>", styles["cell"])
+        linked_name = Paragraph(f"<a href='#{item_anchor}'><font color='#1e3a8a'><b>{img_name}</b></font></a>", styles["cell"])
 
+        total_solders = stats.get("total_solders", 0)
         item_table_data.append([
             f"#{idx}",
             linked_name,
-            str(stats.get("total_solders", 0)),
-            str(stats.get("void_ng_count", 0)),
-            str(stats.get("bridge_count", 0)),
-            str(stats.get("insufficient_count", 0)),
+            str(total_solders),
+            _pct_ratio(stats.get("void_ng_count", 0), total_solders),
+            _pct_ratio(stats.get("bridge_count", 0), total_solders),
+            _pct_ratio(stats.get("insufficient_count", 0), total_solders),
             str(stats.get("manual_cleared_count", 0)),
             b_status,
         ])
@@ -474,6 +488,11 @@ def _build_batch_item_list_flowables(
     t_item_list = Table(item_table_data, colWidths=[1.5 * cm, 5.5 * cm, 2.0 * cm, 1.8 * cm, 1.8 * cm, 1.8 * cm, 1.8 * cm, 2.0 * cm])
     t_item_list.setStyle(TableStyle(item_table_styles))
     flowables.append(t_item_list)
+    flowables.append(Spacer(1, 6))
+    flowables.append(Paragraph(
+        "<font color='#64748b' size='8'>注：空洞 / 桥连 / 虚焊 三列为该类缺陷数量占该工件焊点总数的百分比；人工排除为复核确认排除的误检处数。</font>",
+        styles["cell"],
+    ))
     flowables.append(Spacer(1, 14))
 
     # 彻底删除底部“品质主管”、“工艺工程师”、批次检验日期全部内容
