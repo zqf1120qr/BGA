@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import cv2
@@ -455,6 +456,121 @@ def _apply_win32_window_icon(widget: QWidget, icon_path: str) -> tuple[int, int]
         return (int(hicon_big or 0), int(hicon_small or 0))
     except Exception:
         return (0, 0)
+
+
+def _reveal_win32(path: str) -> bool:
+    """Windows 下通过 Shell API 打开文件夹并选中文件（可自动滚动到该项）。
+
+    不使用 explorer /select,"path" 的原因：该命令行参数在目标文件夹内容较多、
+    或该文件夹窗口已存在时，经常只打开文件夹而丢失选中/滚动定位动作。
+    SHOpenFolderAndSelectItems 是资源管理器自身的定位入口，行为稳定且会滚动到可视区。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        # SHParseDisplayName 不接受正斜杠，必须使用 Windows 反斜杠路径
+        path = os.path.normpath(os.path.abspath(path))
+
+        ole32 = ctypes.windll.ole32
+        shell32 = ctypes.windll.shell32
+
+        shell32.SHParseDisplayName.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        shell32.SHParseDisplayName.restype = ctypes.c_long
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+
+        ole32.CoInitialize(None)
+        try:
+            pidl = ctypes.c_void_p()
+            attrs = wintypes.DWORD()
+            hr = shell32.SHParseDisplayName(path, None, ctypes.byref(pidl), 0, ctypes.byref(attrs))
+            if hr != 0 or not pidl:
+                return False
+            try:
+                # 0 = 无特殊标志；资源管理器会打开父目录、选中该项并滚动到可视位置
+                hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                return hr == 0
+            finally:
+                ole32.CoTaskMemFree(pidl)
+        finally:
+            ole32.CoUninitialize()
+    except Exception:
+        return False
+
+
+def reveal_in_file_manager(target_path: str) -> bool:
+    """在系统文件管理器中定位并选中目标文件（跨平台），成功返回 True。
+
+    选择"打开所在文件夹并选中文件"而非直接打开文件的原因：
+    1. 不依赖 .pdf / .xlsx 的默认关联程序，工业现场机器上关联缺失也能用；
+    2. 不会占用/锁定导出文件，避免同名版本再次导出时提示文件被占用；
+    3. 文件已处于选中状态，双击即可打开，比直接打开只多一步。
+    """
+    if not target_path:
+        return False
+    try:
+        path = os.path.abspath(target_path)
+        if not os.path.exists(path):
+            return False
+        folder = os.path.dirname(path)
+
+        if sys.platform.startswith("win"):
+            if _reveal_win32(os.path.normpath(path)):
+                return True
+            # 兜底：Shell API 异常时退回命令行方式（可能丢失选中动作）
+            try:
+                subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+                return True
+            except Exception:
+                return False
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", path])
+            return True
+
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        return QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+    except Exception:
+        return False
+
+
+def show_export_success_dialog(parent, message: str, file_path: str, title: str = "导出成功") -> None:
+    """导出成功提示框：在「确定」右侧追加「打开所在文件夹」按钮（资源管理器中定位该文件）"""
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setIcon(QMessageBox.Icon.Information)
+    box.setText(message)
+
+    btn_ok = box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+    btn_open = box.addButton("打开所在文件夹", QMessageBox.ButtonRole.ActionRole)
+    btn_open.setToolTip("在文件资源管理器中定位该导出文件")
+    box.setDefaultButton(btn_ok)
+    box.setEscapeButton(btn_ok)
+
+    def _on_open_folder() -> None:
+        if not reveal_in_file_manager(file_path):
+            QMessageBox.information(
+                parent,
+                "提示",
+                f"未能定位到该文件，可能已被移动或删除，请手动前往:\n{file_path}",
+            )
+
+    btn_open.clicked.connect(_on_open_folder)
+    box.exec()
 
 
 class MainWindow(QMainWindow):
@@ -3098,10 +3214,10 @@ class MainWindow(QMainWindow):
                     self._commit_report_exported(ver_num, ver_tag, "PDF", save_path, note_str)
                     progress.close()
                     self.lbl_status_msg.setText(f"批量 PDF 报告 ({ver_tag}) 导出完成: {os.path.basename(save_path)}")
-                    QMessageBox.information(
+                    show_export_success_dialog(
                         self,
-                        "导出成功",
-                        f"已成功将 {len(completed_items)} 张工件质检单合并导出至单份 PDF 文件 ({ver_tag}):\n{save_path}"
+                        f"已成功将 {len(completed_items)} 张工件质检单合并导出至单份 PDF 文件 ({ver_tag}):\n{save_path}",
+                        save_path,
                     )
                 except Exception as e:
                     progress.close()
@@ -3168,7 +3284,7 @@ class MainWindow(QMainWindow):
                     )
                     self._commit_report_exported(ver_num, ver_tag, "PDF(单图)", save_path, note_str)
                     progress.close()
-                    QMessageBox.information(self, "导出成功", f"PDF 质检单 ({ver_tag}) 已保存至:\n{save_path}")
+                    show_export_success_dialog(self, f"PDF 质检单 ({ver_tag}) 已保存至:\n{save_path}", save_path)
                 except Exception as e:
                     progress.close()
                     QMessageBox.critical(self, "导出失败", f"生成 PDF 报告失败: {e}")
@@ -3251,10 +3367,10 @@ class MainWindow(QMainWindow):
                     self._commit_report_exported(ver_num, ver_tag, "Excel", save_path, note_str)
                     progress.close()
                     self.lbl_status_msg.setText(f"批量 Excel 报表 ({ver_tag}) 导出完成: {os.path.basename(save_path)}")
-                    QMessageBox.information(
+                    show_export_success_dialog(
                         self,
-                        "导出成功",
-                        f"已成功将 {len(completed_items)} 张工件质检数据合并导出至单一 Excel 文件 ({ver_tag}):\n{save_path}"
+                        f"已成功将 {len(completed_items)} 张工件质检数据合并导出至单一 Excel 文件 ({ver_tag}):\n{save_path}",
+                        save_path,
                     )
                 except Exception as e:
                     progress.close()
@@ -3304,7 +3420,7 @@ class MainWindow(QMainWindow):
                     )
                     self._commit_report_exported(ver_num, ver_tag, "Excel(单图)", save_path, note_str)
                     progress.close()
-                    QMessageBox.information(self, "导出成功", f"Excel 数据表 ({ver_tag}) 已保存至:\n{save_path}")
+                    show_export_success_dialog(self, f"Excel 数据表 ({ver_tag}) 已保存至:\n{save_path}", save_path)
                 except Exception as e:
                     progress.close()
                     QMessageBox.critical(self, "导出失败", f"生成 Excel 表格失败: {e}")
