@@ -19,7 +19,7 @@ X射线 工业级 PDF 质检单报表生成器 (PDF Reporter)
    - 系统评判指标只填系统设置参数 (如 ≤15.0%)，无多余长句；
    - 系统初判与人工复判指标统计分别以两个独立 4x4 表格呈现，完整保留8项指标且白字清晰；
    - 全景高清纯缺陷图、图例条、缺陷明细清单；
-   - 底部只保留“人工复核员”和“审核日期”。
+   - 底部只保留“检验员”和“检验日期”。
 """
 from __future__ import annotations
 
@@ -507,7 +507,7 @@ def _build_single_item_flowables(
     3. 系统评判指标只填系统设置参数 (如 ≤15.0%)；
     4. 系统初判与人工复判指标统计分别以两个独立 4x4 表格呈现，表头纯白加粗，未检测填 /；
     5. 全景标注图与明细清单；
-    6. 底部只留人工复核员和审核日期。
+    6. 底部只留检验员和检验日期。
     """
     from reportlab.lib import colors
     from reportlab.lib.units import cm
@@ -921,11 +921,11 @@ def _build_single_item_flowables(
 
     flowables.append(Spacer(1, 5))
 
-    # 7. 底部签字栏: 只留“人工复核员”和“审核日期”
+    # 7. 底部签字栏: 只留“检验员”和“检验日期”
     sign_data = [
         [
-            Paragraph("<b>人工复核员:</b> ________________", styles["cell_bold"]),
-            Paragraph(f"<b>审核日期:</b> {now_str[:10]}", styles["cell_bold_right"]),
+            Paragraph("<b>检验员:</b> ________________", styles["cell_bold"]),
+            Paragraph(f"<b>检验日期:</b> {now_str[:10]}", styles["cell_bold_right"]),
         ]
     ]
     t_sign = Table(sign_data, colWidths=[9.0 * cm, 9.0 * cm])
