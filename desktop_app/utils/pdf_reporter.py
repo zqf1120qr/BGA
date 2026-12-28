@@ -201,13 +201,18 @@ def _get_styles(font_name: str):
     }
 
 
-def _build_batch_xray_cover_flowables(
+def _inspection_id(image_name: str) -> str:
+    return os.path.splitext(os.path.basename(image_name))[0]
+
+
+def _build_xray_cover_flowables(
     batch_title: str,
     batch_items: List[Dict[str, Any]],
     styles: Dict[str, Any],
     font_name: str,
     overview_key: str = "bga_batch_overview",
-    folder_name: str = "/",
+    inspection_id: str = "/",
+    is_batch: bool = True,
     void_threshold: Optional[float] = None,
     report_version: Optional[str] = None,
     version_note: Optional[str] = None,
@@ -216,7 +221,7 @@ def _build_batch_xray_cover_flowables(
     product_no: Optional[str] = None,
 ) -> list:
     """
-    构建批量报告的封面/总览页: 100% 遵照优化后的《X 射线检测报告》标准格式
+    构建单张及批量报告的封面/总览页: 100% 遵照优化后的《X 射线检测报告》标准格式
     涵盖：
     1. 页面垂直比例饱满，消除下部大片空白；
     2. 表头深色底纹纯白加粗显示，绝不发黑；
@@ -232,7 +237,8 @@ def _build_batch_xray_cover_flowables(
     flowables = []
 
     # 注册书签
-    flowables.append(BookmarkFlowable(title="【批次质检总览】(X 射线检测报告)", key=overview_key, level=0))
+    overview_title = "【批次质检总览】(X 射线检测报告)" if is_batch else "X 射线检测报告"
+    flowables.append(BookmarkFlowable(title=overview_title, key=overview_key, level=0))
 
     # 顶部空隙与标题间距优化 (整页居中舒展，消除底部空白)
     flowables.append(Spacer(1, 20))
@@ -296,6 +302,7 @@ def _build_batch_xray_cover_flowables(
         raw_v_thresh = batch_items[0].get("summary_stats", {}).get("void_threshold")
     v_thresh_pct = float(raw_v_thresh if raw_v_thresh is not None else 0.15) * 100.0
 
+    verdict_label = "批次综合判定结果" if is_batch else "工件综合判定结果"
     conclusion_html = (
         f"<font size='9.5'><b>【检验结论】</b></font><br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;本次共送检 X射线 工件 <b>{total_boards}</b> {BOARD_UNIT}，受检焊球 <b>{total_solders}</b> 点。<br/>"
@@ -304,7 +311,7 @@ def _build_batch_xray_cover_flowables(
         f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>桥连短路：</b>合格 {pass_bridge_boards} {BOARD_UNIT}，短路不良 {ng_bridge_boards} {BOARD_UNIT} (累计检出桥连短路 {total_bridge} 对)；<br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>虚焊少锡：</b>合格 {pass_insuff_boards} {BOARD_UNIT}，少锡不良 {ng_insuff_boards} {BOARD_UNIT} (累计检出少锡缩减 {total_insuff} 处)；<br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;● <b>人工复核：</b>共确认排除误检 {total_cleared} 处。<br/>"
-        f"&nbsp;&nbsp;&nbsp;&nbsp;<b>批次综合判定结果：{concl_verdict}</b><br/>"
+        f"&nbsp;&nbsp;&nbsp;&nbsp;<b>{verdict_label}：{concl_verdict}</b><br/>"
         f"&nbsp;&nbsp;&nbsp;&nbsp;<font color='#64748b'><i>(注：锡球状态、偏移、焊球间隙、透锡率及多余物指标本次检验免检/不适用，对应单元格留空)</i></font>"
     )
 
@@ -315,8 +322,8 @@ def _build_batch_xray_cover_flowables(
         [_c_bold("产品名称"), Paragraph(f"<b>{_meta_text(batch_title, '')}</b>", styles["cell_bold_center"]), _c_bold("产品编号"), _c_center(_meta_text(product_no))],
         # 行 2: 送检数量居中，不加焊球数量 (跨 1~3)
         [_c_bold("送检数量"), _c_center(f"{total_boards} {BOARD_UNIT}"), "", ""],
-        # 行 3: 送检位号居中 (跨 1~3)，显示文件夹名称
-        [_c_bold("送检位号"), _c_center("" if folder_name in ("/", "", None) else folder_name), "", ""],
+        # 行 3: 送检位号居中 (跨 1~3)，按工件清单顺序显示图片位号
+        [_c_bold("送检位号"), _c_center(_meta_text(inspection_id)), "", ""],
         # 行 4: 分隔行
         ["", "", "", ""],
         # 行 5: 检验项目表头 (纯白字体)
@@ -625,7 +632,7 @@ def _build_single_item_flowables(
         ],
         [
             Paragraph("<b>送检位号:</b>", styles["cell_bold"]),
-            Paragraph(image_name, styles["cell"]),
+            Paragraph(_inspection_id(image_name), styles["cell"]),
             Paragraph("<b>检测模式:</b>", styles["cell_bold"]),
             Paragraph("全项综合检测 (空洞+连锡+虚焊)", styles["cell"]),
             Paragraph("<b>系统初判</b>", styles["cell_bold_center"]),
@@ -973,10 +980,10 @@ def export_inspection_pdf(
     report_version: Optional[str] = None,
     version_note: Optional[str] = None,
 ):
-    """单张图像质检报告导出为 PDF (100% 遵照定制单片模板规范)"""
+    """单张 PDF：检测报告首页和工件分析明细，不生成批次清单。"""
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import cm
-    from reportlab.platypus import SimpleDocTemplate
+    from reportlab.platypus import PageBreak, SimpleDocTemplate
 
     font_name = _ensure_font_registered()
     styles = _get_styles(font_name)
@@ -1008,14 +1015,28 @@ def export_inspection_pdf(
         except Exception as e:
             print(f"[WARN] 渲染单图纯缺陷标注图失败: {e}")
 
-    story = _build_single_item_flowables(
+    story = _build_xray_cover_flowables(
+        batch_title=product_name or image_name,
+        batch_items=[{"summary_stats": summary_stats}],
+        styles=styles,
+        font_name=font_name,
+        overview_key="bga_single_overview",
+        is_batch=False,
+        batch_no=batch_no,
+        product_no=product_no,
+        inspection_id=_inspection_id(image_name),
+        report_version=report_version,
+        version_note=version_note,
+    )
+    story.append(PageBreak())
+    details = _build_single_item_flowables(
         image_name=image_name,
         summary_stats=summary_stats,
         records=records,
         preview_img_path=actual_preview,
         styles=styles,
         font_name=font_name,
-        bookmark_key="bga_single_overview",
+        bookmark_key="bga_single_detail",
         bridge_defects=bridge_defects,
         product_name=product_name,
         batch_no=batch_no,
@@ -1023,6 +1044,8 @@ def export_inspection_pdf(
         report_version=report_version,
         version_note=version_note,
     )
+
+    story.extend(details)
 
     if progress_callback:
         progress_callback(2, 2, "正在编译并保存高精度 PDF 质检单...")
@@ -1074,7 +1097,7 @@ def export_batch_inspection_pdf(
 
     story = []
 
-    # 1. 确定文件夹名称 (用于总报告页“送检位号”) 与 统一产品名称
+    # 1. 确定批量产品名称，未填写时使用文件夹名称
     folder_name = batch_folder_name
     if not folder_name and batch_items:
         first_img = batch_items[0].get("image_path", "")
@@ -1087,19 +1110,24 @@ def export_batch_inspection_pdf(
 
     unified_product_name = batch_product_name or (folder_name if folder_name != "/" else "X射线 批量送检板卡")
 
+    inspection_ids = "、".join(
+        _inspection_id(item.get("image_name") or item.get("image_path") or f"item_{idx}")
+        for idx, item in enumerate(batch_items, start=1)
+    )
+
     overview_key = "bga_batch_overview"
     list_key = "bga_batch_item_list"
 
     # ==============================================================
     # 🌟 第一部分：封面/总览页 (100% 遵照优化版《X 射线检测报告》)
     # ==============================================================
-    cover_flowables = _build_batch_xray_cover_flowables(
+    cover_flowables = _build_xray_cover_flowables(
         batch_title=unified_product_name,
         batch_items=batch_items,
         styles=styles,
         font_name=font_name,
         overview_key=overview_key,
-        folder_name=folder_name,
+        inspection_id=inspection_ids,
         report_version=report_version,
         version_note=version_note,
         customer_name=batch_customer_name,
