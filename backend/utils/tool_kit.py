@@ -14,6 +14,15 @@ RAW_CIRCLE_RESCUE_MIN_CONF = 0.65
 RAW_CIRCLE_RESCUE_MAX_CONTOUR_RATIO = 0.36
 
 
+def imread_unicode(path: str) -> np.ndarray:
+    # Let NumPy open Unicode paths; OpenCV on Windows may misread the filename.
+    data = np.fromfile(path, dtype=np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    if img is None:
+        raise ValueError(f"无法解码图片，请检查文件是否损坏或格式是否受支持：{path}")
+    return img
+
+
 def imwrite_unicode(path: str, img: np.ndarray) -> None:
     ext = os.path.splitext(path)[1] or ".png"
     ok, buf = cv2.imencode(ext, img)
